@@ -39,6 +39,41 @@ pub struct ContainerDetail {
     pub volumes: Vec<VolumeMount>,
 }
 
+/// A short-lived container that runs one command to completion against a volume, then is removed.
+#[derive(Debug, Clone, PartialEq)]
+pub struct OneOff {
+    pub image: String,
+    /// Replaces the image's entrypoint, so `command` is the whole command line.
+    pub command: Vec<String>,
+    /// A named volume and where it is mounted, when the command needs the state.
+    pub volume: Option<VolumeMount>,
+    /// Files copied into the container before it starts, as (absolute path, content): how a secret reaches the
+    /// command without appearing on its command line or in its environment.
+    pub files: Vec<(String, Vec<u8>)>,
+}
+
+/// What a one-off command or an exec printed, and how it exited.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct RunOutput {
+    pub code: i64,
+    pub stdout: String,
+    pub stderr: String,
+}
+
+/// Everything needed to create the long-running gateway container.
+#[derive(Debug, Clone, PartialEq)]
+pub struct GatewaySpec {
+    pub name: String,
+    pub image: String,
+    pub command: Vec<String>,
+    pub volume: VolumeMount,
+    /// The host address and port the gateway's port is published on.
+    pub listen: String,
+    pub host_port: u16,
+    pub container_port: u16,
+    pub labels: BTreeMap<String, String>,
+}
+
 #[allow(async_fn_in_trait)] // only ever used through generics, never as a trait object
 pub trait Runtime {
     /// Every container, running or not, whose image is a gateway image.
@@ -47,6 +82,21 @@ pub trait Runtime {
     async fn container(&self, name: &str) -> anyhow::Result<Option<ContainerDetail>>;
     /// The size in bytes of each named volume the runtime can measure.
     async fn volume_sizes(&self) -> anyhow::Result<BTreeMap<String, i64>>;
+    /// Pulls an image, reporting progress lines as they arrive.
+    async fn pull(&self, image: &str, progress: &mut dyn FnMut(&str)) -> anyhow::Result<()>;
+    async fn volume_exists(&self, name: &str) -> anyhow::Result<bool>;
+    async fn create_volume(&self, name: &str, labels: &BTreeMap<String, String>) -> anyhow::Result<()>;
+    async fn remove_volume(&self, name: &str) -> anyhow::Result<()>;
+    /// Runs a command in a fresh container from `image` and removes the container afterwards.
+    async fn run_once(&self, spec: &OneOff) -> anyhow::Result<RunOutput>;
+    async fn create_gateway(&self, spec: &GatewaySpec) -> anyhow::Result<()>;
+    async fn start(&self, name: &str) -> anyhow::Result<()>;
+    /// Stops and removes a container, whatever its state.
+    async fn remove_container(&self, name: &str) -> anyhow::Result<()>;
+    /// Runs a command inside a running container; `env` is set for that command alone.
+    async fn exec(&self, name: &str, command: &[String], env: &[String]) -> anyhow::Result<RunOutput>;
+    /// Reads one file out of a container, running or not.
+    async fn read_file(&self, name: &str, path: &str) -> anyhow::Result<Vec<u8>>;
 }
 
 /// Whether an image reference names the gateway image, from any registry, with any tag or digest.

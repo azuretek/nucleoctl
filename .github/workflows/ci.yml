@@ -101,44 +101,47 @@ jobs:
           if-no-files-found: error
 
   integration:
-    # The newest published gateway image, started for real, read by status: a Núcleo release that changes the
-    # image name, its version labels or its health check fails here.
+    # A real install of the newest Núcleo release on a clean runner, then status and token against it: a release
+    # that changes the image name, its labels, its health check or how its config is written fails here.
     needs: build
     runs-on: ubuntu-24.04
     timeout-minutes: 20
+    env:
+      NUCLEOCTL: ./nucleoctl-x86_64-unknown-linux-musl
+      # Read by nucleoctl to look up the newest release without the anonymous rate limit.
+      GITHUB_TOKEN: ${{ github.token }}
     steps:
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: nucleoctl-x86_64-unknown-linux-musl
-      - name: start the newest gateway release
-        env:
-          GH_TOKEN: ${{ github.token }}
+      - name: install prints a plan and changes nothing
         run: |
-          image=$(gh release list -R azuretek/nucleo --limit 1 --json tagName -q '.[0].tagName' | xargs -I{} gh release view {} -R azuretek/nucleo --json body -q .body | grep -oE 'ghcr\.io/[^` ]+' | head -1)
-          test -n "$image" || { echo "could not find the newest gateway image" >&2; exit 1; }
-          echo "IMAGE=$image" >> "$GITHUB_ENV"
-          # The state directory sits under the image user's home, read from the image rather than written here.
-          home=$(docker run --rm --entrypoint sh "$image" -c 'printf %s "$HOME"')
-          test -n "$home" || { echo "could not read the image user's home" >&2; exit 1; }
-          docker run -d --name gateway -e OPENCLAW_GATEWAY_TOKEN="$(openssl rand -hex 16)" \
-            -v "gateway-state:$home/.openclaw" "$image" node openclaw.mjs gateway --allow-unconfigured
-      - name: wait for its health check
+          chmod +x "$NUCLEOCTL"
+          "$NUCLEOCTL" install
+          test -z "$(docker ps -aq)" || { echo "the plan created a container" >&2; exit 1; }
+          test -z "$(docker volume ls -q)" || { echo "the plan created a volume" >&2; exit 1; }
+      - name: install --apply
         run: |
-          end=$((SECONDS + 600))
-          until [ "$(docker inspect -f '{{.State.Health.Status}}' gateway)" != starting ] || [ "$(docker inspect -f '{{.State.Status}}' gateway)" != running ]; do
-            [ $SECONDS -lt $end ] || { echo "still starting after 600s" >&2; break; }
-            sleep 5
-          done
-          docker inspect -f '{{.State.Status}} {{.State.Health.Status}}' gateway
-      - name: status reads the running gateway
+          "$NUCLEOCTL" install --apply | tee install.log
+          echo "TOKEN=$(tail -1 install.log)" >> "$GITHUB_ENV"
+      - name: the install is healthy, holds its token and refuses a second install
         run: |
-          chmod +x nucleoctl-x86_64-unknown-linux-musl
-          ./nucleoctl-x86_64-unknown-linux-musl status
-          ./nucleoctl-x86_64-unknown-linux-musl status --json > status.json
-          jq -e --arg tag "${IMAGE##*:}" '.state == "running" and .health == "healthy" and .version == $tag and (.pin | length > 0) and (.digest | startswith("ghcr.io/")) and (.volumes[0].name == "gateway-state")' status.json
+          echo "::add-mask::$TOKEN"
+          "$NUCLEOCTL" status --json > status.json
+          jq . status.json
+          jq -e '.state == "running" and .health == "healthy" and .version == (.image | split(":") | last) and (.pin | length > 0) and (.volumes[0].name == "nucleo-state")' status.json
+          [ "$("$NUCLEOCTL" token)" = "$TOKEN" ] || { echo "token does not print the installed token" >&2; exit 1; }
+          if docker inspect nucleo-gateway | grep -qF "$TOKEN"; then echo "the token is in the container's config" >&2; exit 1; fi
+          code=$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:18789/)
+          [ "$code" = 200 ] || { echo "the Control UI answered $code" >&2; exit 1; }
+          docker exec nucleo-gateway node dist/index.js gateway call health --url ws://127.0.0.1:18789 --token "$TOKEN" --json > /dev/null
+          if docker exec nucleo-gateway node dist/index.js gateway call health --url ws://127.0.0.1:18789 --token wrong --json > /dev/null 2>&1; then
+            echo "a wrong token signed in" >&2; exit 1
+          fi
+          if "$NUCLEOCTL" install --apply; then echo "a second install did not refuse" >&2; exit 1; fi
       - name: gateway log on failure
         if: failure()
-        run: docker logs gateway 2>&1 | tail -50
+        run: docker logs nucleo-gateway 2>&1 | tail -50
 
   tests:
     # The required check: every build leg and the integration run, so a ruleset names one check, not seven.

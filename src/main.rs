@@ -5,6 +5,8 @@
 //! Exit codes: 0 success, 1 an error, 2 a usage error, 3 the gateway was found but is not running and healthy.
 
 mod docker;
+mod install;
+mod release;
 mod runtime;
 mod status;
 
@@ -21,7 +23,7 @@ const KUBECTL_PLUGIN_NAME: &str = "kubectl-nucleo";
 #[command(
     name = "nucleoctl",
     version,
-    about = "Run Núcleo at home: status, and soon install, update, rollback and backup"
+    about = "Run Núcleo at home: install and status, and soon update, rollback and backup"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -38,6 +40,36 @@ enum Command {
         /// Print JSON instead of text.
         #[arg(long)]
         json: bool,
+    },
+    /// Set up a gateway on this machine's Docker. Prints the plan; changes nothing without --apply.
+    Install {
+        /// The Núcleo release to install, such as 0.0.1-dev.137. The newest release when omitted.
+        #[arg(long, conflicts_with = "image")]
+        version: Option<String>,
+        /// A full image reference to install instead of a Núcleo release.
+        #[arg(long)]
+        image: Option<String>,
+        /// The host address the Control UI is published on. 0.0.0.0 opens it to the network.
+        #[arg(long, default_value = install::DEFAULT_LISTEN)]
+        listen: String,
+        /// The host port the Control UI is published on.
+        #[arg(long, default_value_t = install::DEFAULT_PORT)]
+        port: u16,
+        /// The gateway container's name.
+        #[arg(long, default_value = install::DEFAULT_NAME)]
+        name: String,
+        /// The named volume that keeps the gateway's state.
+        #[arg(long, default_value = install::DEFAULT_VOLUME)]
+        volume: String,
+        /// Make the install, rather than only printing the plan.
+        #[arg(long)]
+        apply: bool,
+    },
+    /// Print the gateway's sign-in token.
+    Token {
+        /// The gateway container's name. Found by its image when there is only one.
+        #[arg(long)]
+        container: Option<String>,
     },
 }
 
@@ -80,6 +112,35 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                 print!("{}", status::render(&status));
             }
             Ok(if status.is_healthy() { ExitCode::SUCCESS } else { ExitCode::from(3) })
+        }
+        Command::Install { version, image, listen, port, name, volume, apply } => {
+            let image = match (image, version) {
+                (Some(image), _) => image,
+                (None, Some(version)) => release::image_for_version(release::DEFAULT_IMAGE_REPO, &version),
+                (None, None) => release::newest_image(release::DEFAULT_RELEASES_REPO)?,
+            };
+            let options = install::Options { image, name, volume, listen, port };
+            let docker = docker::DockerRuntime::connect().await?;
+            install::check(&docker, &options).await?;
+            if !apply {
+                println!("nucleoctl install will:");
+                for (i, step) in install::plan(&options).iter().enumerate() {
+                    println!("  {}. {step}", i + 1);
+                }
+                println!("Nothing has changed. Run it again with --apply to install.");
+                return Ok(ExitCode::SUCCESS);
+            }
+            let installed = install::apply(&docker, &options, &mut |line| println!("{line}")).await?;
+            println!();
+            println!("Núcleo is running. Open the Control UI at {}", installed.url);
+            println!("Sign in with this token (nucleoctl token prints it again):");
+            println!("{}", installed.token);
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Token { container } => {
+            let docker = docker::DockerRuntime::connect().await?;
+            println!("{}", install::token(&docker, container.as_deref()).await?);
+            Ok(ExitCode::SUCCESS)
         }
     }
 }
