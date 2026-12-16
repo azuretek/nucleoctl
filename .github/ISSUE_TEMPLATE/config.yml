@@ -1,0 +1,5 @@
+blank_issues_enabled: false
+contact_links:
+  - name: A bug in Núcleo itself
+    url: https://github.com/azuretek/nucleo/issues
+    about: "If the gateway misbehaves while nucleoctl does what it should, report it on Núcleo."
