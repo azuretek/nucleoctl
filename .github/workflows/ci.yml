@@ -133,18 +133,22 @@ jobs:
       - name: install --apply, one release behind
         run: |
           "$NUCLEOCTL" install --version "$OLDER" --apply | tee install.log
-          echo "TOKEN=$(tail -1 install.log)" >> "$GITHUB_ENV"
       - name: the install is healthy, holds its token and refuses a second install
         run: |
-          echo "::add-mask::$TOKEN"
+          # The token is never printed: steps read it into a variable and keep only its SHA-256 across steps. The
+          # mask is a backstop in case a later change prints it by mistake.
+          token=$("$NUCLEOCTL" token)
+          echo "::add-mask::$token"
+          echo "$token" | grep -qxE '[0-9a-f]{64}' || { echo "token is not 64 hex characters" >&2; exit 1; }
+          echo "TOKEN_SHA256=$(printf %s "$token" | sha256sum | cut -d' ' -f1)" >> "$GITHUB_ENV"
+          if grep -qF "$token" install.log; then echo "install printed the token" >&2; exit 1; fi
           "$NUCLEOCTL" status --json > status.json
           jq . status.json
           jq -e --arg v "$OLDER" '.state == "running" and .health == "healthy" and .version == $v and (.pin | length > 0) and (.volumes[0].name == "nucleo-state")' status.json
-          [ "$("$NUCLEOCTL" token)" = "$TOKEN" ] || { echo "token does not print the installed token" >&2; exit 1; }
-          if docker inspect nucleo-gateway | grep -qF "$TOKEN"; then echo "the token is in the container's config" >&2; exit 1; fi
+          if docker inspect nucleo-gateway | grep -qF "$token"; then echo "the token is in the container's config" >&2; exit 1; fi
           code=$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:18789/)
           [ "$code" = 200 ] || { echo "the Control UI answered $code" >&2; exit 1; }
-          docker exec nucleo-gateway node dist/index.js gateway call health --url ws://127.0.0.1:18789 --token "$TOKEN" --json > /dev/null
+          docker exec nucleo-gateway node dist/index.js gateway call health --url ws://127.0.0.1:18789 --token "$token" --json > /dev/null
           if docker exec nucleo-gateway node dist/index.js gateway call health --url ws://127.0.0.1:18789 --token wrong --json > /dev/null 2>&1; then
             echo "a wrong token signed in" >&2; exit 1
           fi
@@ -161,7 +165,7 @@ jobs:
           "$NUCLEOCTL" update
           "$NUCLEOCTL" update --apply
           healthy_at "$NEWEST"
-          [ "$("$NUCLEOCTL" token)" = "$TOKEN" ] || { echo "the update changed the token" >&2; exit 1; }
+          [ "$("$NUCLEOCTL" token | tr -d '\n' | sha256sum | cut -d' ' -f1)" = "$TOKEN_SHA256" ] || { echo "the update changed the token" >&2; exit 1; }
           if "$NUCLEOCTL" update --apply; then echo "an update to the running release did not refuse" >&2; exit 1; fi
           docker exec nucleo-gateway touch "$state/made-after-update"
           "$NUCLEOCTL" rollback

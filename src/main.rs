@@ -167,8 +167,7 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             let installed = install::apply(&docker, &options, &mut |line| println!("{line}")).await?;
             println!();
             println!("Núcleo is running. Open the Control UI at {}", installed.url);
-            println!("Sign in with this token (nucleoctl token prints it again):");
-            println!("{}", installed.token);
+            println!("Sign in with the gateway's token, which nucleoctl token prints.");
             Ok(ExitCode::SUCCESS)
         }
         Command::Update { version, image, container, health_deadline, no_rollback, allow_downgrade, apply } => {
