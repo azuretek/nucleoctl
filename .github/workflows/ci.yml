@@ -1,0 +1,184 @@
+name: ci
+
+# Every platform is built and run on its own runner, never cross-built, so each binary is proven where it runs.
+# `lint` and `tests` are the two checks the main ruleset requires; `tests` stands for the whole matrix and the
+# integration run. A push to main that passes both publishes a dev pre-release carrying every binary.
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  lint:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: 1.100.1
+          components: clippy, rustfmt
+      - run: cargo fmt --check
+      - run: cargo clippy --all-targets --locked -- -D warnings
+
+  build:
+    name: build (${{ matrix.target }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-24.04, target: x86_64-unknown-linux-musl }
+          - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-musl }
+          - { os: macos-latest, target: aarch64-apple-darwin }
+          - { os: macos-15-intel, target: x86_64-apple-darwin }
+          - { os: windows-latest, target: x86_64-pc-windows-msvc, exe: .exe }
+          - { os: windows-11-arm, target: aarch64-pc-windows-msvc, exe: .exe }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: 1.100.1
+          targets: ${{ matrix.target }}
+      - name: musl linker
+        if: contains(matrix.target, 'linux-musl')
+        run: sudo apt-get update -q && sudo apt-get install -y -q musl-tools
+      - run: cargo test --locked --target ${{ matrix.target }}
+      - run: cargo build --locked --release --target ${{ matrix.target }}
+      - name: the built binary runs here
+        run: |
+          set -u
+          bin="target/${{ matrix.target }}/release/nucleoctl${{ matrix.exe }}"
+          "$bin" --version | tee version.txt
+          grep -qx "nucleoctl $(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)" version.txt
+
+          # Runs a command that must exit 1 with a given message. Each check fails the step on its own: under
+          # `bash -e`, a false test on the left of `&&` mid-script would not.
+          expect_error() {
+            local message="$1"; shift
+            set +e; "$@" 2> err.txt; local code=$?; set -e
+            cat err.txt
+            if [ "$code" -ne 1 ]; then echo "expected exit 1 from $*, got $code" >&2; exit 1; fi
+            if ! grep -q "$message" err.txt; then echo "expected \"$message\" from $*" >&2; exit 1; fi
+          }
+
+          # No Docker to reach must be one clear error and exit 1, never a crash.
+          if [ "${{ runner.os }}" = Windows ]; then nowhere='npipe:////./pipe/nucleoctl_nowhere'; else nowhere='unix:///nonexistent/docker.sock'; fi
+          DOCKER_HOST="$nowhere" expect_error 'is Docker installed and running?' "$bin" status
+
+          # Started under the kubectl plugin name, it says the backend is not there yet.
+          cp "$bin" "kubectl-nucleo${{ matrix.exe }}"
+          expect_error 'Kubernetes backend is not available yet' "./kubectl-nucleo${{ matrix.exe }}" status
+
+          # Where the runner has a Docker engine of its own, nucleoctl must reach it over the default socket or pipe.
+          if docker info >/dev/null 2>&1; then
+            expect_error 'no Núcleo install found' "$bin" status
+            echo "reached this runner's Docker engine over its default endpoint"
+          else
+            echo "this runner has no Docker engine; the default-endpoint check is skipped here"
+          fi
+      - name: name the binary for release
+        run: cp "target/${{ matrix.target }}/release/nucleoctl${{ matrix.exe }}" "nucleoctl-${{ matrix.target }}${{ matrix.exe }}"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: nucleoctl-${{ matrix.target }}
+          path: nucleoctl-${{ matrix.target }}${{ matrix.exe }}
+          if-no-files-found: error
+
+  integration:
+    # The newest published gateway image, started for real, read by status: a Núcleo release that changes the
+    # image name, its version labels or its health check fails here.
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: nucleoctl-x86_64-unknown-linux-musl
+      - name: start the newest gateway release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          image=$(gh release list -R azuretek/nucleo --limit 1 --json tagName -q '.[0].tagName' | xargs -I{} gh release view {} -R azuretek/nucleo --json body -q .body | grep -oE 'ghcr\.io/[^` ]+' | head -1)
+          test -n "$image" || { echo "could not find the newest gateway image" >&2; exit 1; }
+          echo "IMAGE=$image" >> "$GITHUB_ENV"
+          # The state directory sits under the image user's home, read from the image rather than written here.
+          home=$(docker run --rm --entrypoint sh "$image" -c 'printf %s "$HOME"')
+          test -n "$home" || { echo "could not read the image user's home" >&2; exit 1; }
+          docker run -d --name gateway -e OPENCLAW_GATEWAY_TOKEN="$(openssl rand -hex 16)" \
+            -v "gateway-state:$home/.openclaw" "$image" node openclaw.mjs gateway --allow-unconfigured
+      - name: wait for its health check
+        run: |
+          end=$((SECONDS + 600))
+          until [ "$(docker inspect -f '{{.State.Health.Status}}' gateway)" != starting ] || [ "$(docker inspect -f '{{.State.Status}}' gateway)" != running ]; do
+            [ $SECONDS -lt $end ] || { echo "still starting after 600s" >&2; break; }
+            sleep 5
+          done
+          docker inspect -f '{{.State.Status}} {{.State.Health.Status}}' gateway
+      - name: status reads the running gateway
+        run: |
+          chmod +x nucleoctl-x86_64-unknown-linux-musl
+          ./nucleoctl-x86_64-unknown-linux-musl status
+          ./nucleoctl-x86_64-unknown-linux-musl status --json > status.json
+          jq -e --arg tag "${IMAGE##*:}" '.state == "running" and .health == "healthy" and .version == $tag and (.pin | length > 0) and (.digest | startswith("ghcr.io/")) and (.volumes[0].name == "gateway-state")' status.json
+      - name: gateway log on failure
+        if: failure()
+        run: docker logs gateway 2>&1 | tail -50
+
+  tests:
+    # The required check: every build leg and the integration run, so a ruleset names one check, not seven.
+    needs: [build, integration]
+    if: always()
+    runs-on: ubuntu-24.04
+    steps:
+      - run: |
+          echo "build: ${{ needs.build.result }}, integration: ${{ needs.integration.result }}"
+          [ "${{ needs.build.result }}" = success ] && [ "${{ needs.integration.result }}" = success ]
+
+  release:
+    # A dev pre-release per green push to main, keeping the newest 10.
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: [lint, tests]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: nucleoctl-*
+          merge-multiple: true
+          path: dist
+      - name: publish the dev pre-release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          tag="v${version}-dev.${{ github.run_number }}"
+          (cd dist && sha256sum nucleoctl-* > SHA256SUMS && cat SHA256SUMS)
+          test "$(ls dist/nucleoctl-* | wc -l)" -eq 6
+          gh release create "$tag" dist/* --prerelease --target "$GITHUB_SHA" --title "$tag" \
+            --notes "Development build of $GITHUB_SHA. Every binary was built and tested on its own platform; check a download against SHA256SUMS."
+      - name: keep the newest 10 dev pre-releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release list --limit 200 --json tagName,isPrerelease,createdAt \
+            -q '[.[] | select(.isPrerelease and (.tagName | test("-dev\\.")))] | sort_by(.createdAt) | reverse | .[10:] | .[].tagName' |
+            while IFS= read -r old; do gh release delete "$old" --cleanup-tag --yes; done

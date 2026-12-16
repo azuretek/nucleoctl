@@ -1,0 +1,313 @@
+//! `nucleoctl status`: what is running, which release it is, whether it is healthy, and where its state lives.
+
+use std::fmt::Write as _;
+
+use anyhow::{Context, anyhow, bail};
+use serde::Serialize;
+
+use crate::runtime::{ContainerDetail, Runtime};
+
+/// Image labels a gateway release carries. The version and revision are the OCI standard labels; the pin is
+/// the upstream release the build is based on.
+const LABEL_VERSION: &str = "org.opencontainers.image.version";
+const LABEL_REVISION: &str = "org.opencontainers.image.revision";
+const LABEL_PIN: &str = "nucleo.pin";
+
+#[derive(Debug, Serialize, PartialEq)]
+pub struct Status {
+    pub container: String,
+    pub state: String,
+    pub health: Option<String>,
+    pub started_at: Option<String>,
+    pub image: String,
+    pub digest: Option<String>,
+    pub version: Option<String>,
+    pub pin: Option<String>,
+    pub revision: Option<String>,
+    pub volumes: Vec<VolumeStatus>,
+    /// Things that could not be read, said out loud rather than shown as blanks.
+    pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Serialize, PartialEq)]
+pub struct VolumeStatus {
+    pub name: String,
+    pub destination: String,
+    pub size_bytes: Option<i64>,
+}
+
+impl Status {
+    /// Running, and either healthy or without a health check to say otherwise.
+    pub fn is_healthy(&self) -> bool {
+        self.state == "running" && self.health.as_deref().is_none_or(|h| h == "healthy")
+    }
+}
+
+/// Reads the status of the gateway named `container`, or of the only gateway there is when no name is given.
+pub async fn status<R: Runtime>(runtime: &R, container: Option<&str>) -> anyhow::Result<Status> {
+    let name = match container {
+        Some(name) => name.to_string(),
+        None => find_the_gateway(runtime).await?,
+    };
+    let detail = runtime.container(&name).await?.ok_or_else(|| anyhow!("there is no container named {name}"))?;
+    let mut warnings = Vec::new();
+    let sizes = match runtime.volume_sizes().await {
+        Ok(sizes) => sizes,
+        Err(err) => {
+            warnings.push(format!("volume sizes are unavailable: {err:#}"));
+            Default::default()
+        }
+    };
+    Ok(build(detail, |volume| sizes.get(volume).copied().filter(|size| *size >= 0), warnings))
+}
+
+async fn find_the_gateway<R: Runtime>(runtime: &R) -> anyhow::Result<String> {
+    let gateways = runtime.gateway_containers().await.context("listing containers")?;
+    match gateways.as_slice() {
+        [] => bail!(
+            "no Núcleo install found: no container runs a nucleo-gateway image. \
+             Pass --container NAME if yours runs under another image name."
+        ),
+        [only] => Ok(only.name.clone()),
+        many => {
+            let names: Vec<&str> = many.iter().map(|c| c.name.as_str()).collect();
+            bail!(
+                "{} containers run a nucleo-gateway image ({}); pass --container NAME to pick one",
+                names.len(),
+                names.join(", ")
+            )
+        }
+    }
+}
+
+fn build(detail: ContainerDetail, size_of: impl Fn(&str) -> Option<i64>, mut warnings: Vec<String>) -> Status {
+    let label = |key: &str| detail.image_labels.get(key).cloned();
+    let version = label(LABEL_VERSION);
+    if version.is_none() {
+        warnings.push(format!("the image carries no {LABEL_VERSION} label, so its release is unknown"));
+    }
+    Status {
+        version,
+        pin: label(LABEL_PIN),
+        revision: label(LABEL_REVISION),
+        volumes: detail
+            .volumes
+            .iter()
+            .map(|v| VolumeStatus {
+                name: v.name.clone(),
+                destination: v.destination.clone(),
+                size_bytes: size_of(&v.name),
+            })
+            .collect(),
+        container: detail.name,
+        // Docker keeps the last health verdict after a container stops; it says nothing about a stopped one.
+        health: detail.health.filter(|_| detail.state == "running"),
+        state: detail.state,
+        started_at: detail.started_at,
+        image: detail.image,
+        digest: detail.repo_digest,
+        warnings,
+    }
+}
+
+/// The status as aligned text for a person.
+pub fn render(status: &Status) -> String {
+    let mut out = String::new();
+    let mut row = |key: &str, value: String| {
+        let _ = writeln!(out, "{key:<10} {value}");
+    };
+    row("Container", status.container.clone());
+    let mut state = status.state.clone();
+    if let Some(health) = &status.health {
+        state = format!("{state}, {health}");
+    }
+    if let Some(started) = &status.started_at {
+        state = format!("{state} (started {started})");
+    }
+    row("State", state);
+    row("Image", status.image.clone());
+    if let Some(digest) = &status.digest {
+        row("Digest", digest.clone());
+    }
+    let mut version = status.version.clone().unwrap_or_else(|| "unknown".into());
+    let details: Vec<String> = [
+        status.pin.as_ref().map(|p| format!("pin {p}")),
+        status.revision.as_ref().map(|r| format!("revision {}", &r[..r.len().min(12)])),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    if !details.is_empty() {
+        version = format!("{version} ({})", details.join(", "));
+    }
+    row("Version", version);
+    if status.volumes.is_empty() {
+        row("Volume", "none: this gateway keeps no state in a named volume".into());
+    }
+    for volume in &status.volumes {
+        let size = volume.size_bytes.map(|b| format!(" ({})", human_size(b))).unwrap_or_default();
+        row("Volume", format!("{} -> {}{size}", volume.name, volume.destination));
+    }
+    for warning in &status.warnings {
+        row("Warning", warning.clone());
+    }
+    out
+}
+
+fn human_size(bytes: i64) -> String {
+    const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
+    let mut size = bytes as f64;
+    let mut unit = 0;
+    while size >= 1024.0 && unit < UNITS.len() - 1 {
+        size /= 1024.0;
+        unit += 1;
+    }
+    if unit == 0 { format!("{bytes} B") } else { format!("{size:.1} {}", UNITS[unit]) }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use super::*;
+    use crate::runtime::{Container, VolumeMount};
+
+    /// A runtime holding fixed answers, so every case here runs without Docker.
+    #[derive(Default)]
+    struct Fake {
+        gateways: Vec<Container>,
+        details: Vec<ContainerDetail>,
+        sizes: Option<BTreeMap<String, i64>>,
+    }
+
+    impl Runtime for Fake {
+        async fn gateway_containers(&self) -> anyhow::Result<Vec<Container>> {
+            Ok(self.gateways.clone())
+        }
+        async fn container(&self, name: &str) -> anyhow::Result<Option<ContainerDetail>> {
+            Ok(self.details.iter().find(|d| d.name == name).cloned())
+        }
+        async fn volume_sizes(&self) -> anyhow::Result<BTreeMap<String, i64>> {
+            self.sizes.clone().ok_or_else(|| anyhow!("this runtime cannot measure volumes"))
+        }
+    }
+
+    fn gateway(name: &str) -> (Container, ContainerDetail) {
+        let image = "ghcr.io/example/nucleo-gateway:1.2.3".to_string();
+        let labels = [(LABEL_VERSION, "1.2.3"), (LABEL_PIN, "v2026.12.12"), (LABEL_REVISION, "0123456789abcdef0123")]
+            .into_iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+        (
+            Container { name: name.into(), image: image.clone() },
+            ContainerDetail {
+                name: name.into(),
+                image,
+                repo_digest: Some("ghcr.io/example/nucleo-gateway@sha256:feed".into()),
+                state: "running".into(),
+                health: Some("healthy".into()),
+                started_at: Some("2026-12-16T07:10:25Z".into()),
+                image_labels: labels,
+                volumes: vec![VolumeMount { name: "gateway-state".into(), destination: "/state".into() }],
+            },
+        )
+    }
+
+    fn block_on<F: std::future::Future>(future: F) -> F::Output {
+        tokio::runtime::Builder::new_current_thread().build().unwrap().block_on(future)
+    }
+
+    #[test]
+    fn finds_the_only_gateway_and_reads_its_release_from_the_image_labels() {
+        let (c, d) = gateway("home");
+        let fake = Fake {
+            gateways: vec![c],
+            details: vec![d],
+            sizes: Some([("gateway-state".into(), 3 * 1024 * 1024)].into()),
+        };
+        let s = block_on(status(&fake, None)).unwrap();
+        assert_eq!(s.container, "home");
+        assert_eq!(s.version.as_deref(), Some("1.2.3"));
+        assert_eq!(s.pin.as_deref(), Some("v2026.12.12"));
+        assert_eq!(s.volumes[0].size_bytes, Some(3 * 1024 * 1024));
+        assert!(s.warnings.is_empty());
+        assert!(s.is_healthy());
+        let text = render(&s);
+        assert!(text.contains("running, healthy"), "{text}");
+        assert!(text.contains("1.2.3 (pin v2026.12.12, revision 0123456789ab)"), "{text}");
+        assert!(text.contains("gateway-state -> /state (3.0 MB)"), "{text}");
+    }
+
+    #[test]
+    fn says_plainly_when_there_is_no_install() {
+        let err = block_on(status(&Fake::default(), None)).unwrap_err().to_string();
+        assert!(err.contains("no Núcleo install found"), "{err}");
+    }
+
+    #[test]
+    fn refuses_to_guess_between_two_gateways() {
+        let (a, da) = gateway("one");
+        let (b, db) = gateway("two");
+        let fake = Fake { gateways: vec![a, b], details: vec![da, db], ..Default::default() };
+        let err = block_on(status(&fake, None)).unwrap_err().to_string();
+        assert!(err.contains("one, two") && err.contains("--container"), "{err}");
+        assert_eq!(block_on(status(&fake, Some("two"))).unwrap().container, "two");
+    }
+
+    #[test]
+    fn a_named_container_that_does_not_exist_is_an_error() {
+        let err = block_on(status(&Fake::default(), Some("missing"))).unwrap_err().to_string();
+        assert!(err.contains("no container named missing"), "{err}");
+    }
+
+    #[test]
+    fn unhealthy_or_stopped_is_not_healthy_and_no_health_check_is() {
+        let (c, mut d) = gateway("home");
+        d.health = Some("unhealthy".into());
+        let fake = Fake { gateways: vec![c.clone()], details: vec![d.clone()], sizes: Some(Default::default()) };
+        assert!(!block_on(status(&fake, None)).unwrap().is_healthy());
+        d.state = "exited".into();
+        let fake = Fake { gateways: vec![c.clone()], details: vec![d.clone()], sizes: Some(Default::default()) };
+        let stopped = block_on(status(&fake, None)).unwrap();
+        assert!(!stopped.is_healthy());
+        assert_eq!(stopped.health, None, "a stopped container's last health verdict is not shown");
+        d.health = None;
+        let fake = Fake { gateways: vec![c.clone()], details: vec![d.clone()], sizes: Some(Default::default()) };
+        assert!(!block_on(status(&fake, None)).unwrap().is_healthy());
+        d.state = "running".into();
+        let fake = Fake { gateways: vec![c], details: vec![d], sizes: Some(Default::default()) };
+        assert!(block_on(status(&fake, None)).unwrap().is_healthy());
+    }
+
+    #[test]
+    fn what_cannot_be_read_becomes_a_warning_not_a_blank() {
+        let (c, mut d) = gateway("home");
+        d.image_labels.clear();
+        let fake = Fake { gateways: vec![c], details: vec![d], sizes: None };
+        let s = block_on(status(&fake, None)).unwrap();
+        assert_eq!(s.volumes[0].size_bytes, None);
+        assert_eq!(s.warnings.len(), 2, "{:?}", s.warnings);
+        let text = render(&s);
+        assert!(text.contains("Version    unknown"), "{text}");
+        assert!(text.contains("Warning    volume sizes are unavailable"), "{text}");
+    }
+
+    #[test]
+    fn json_output_names_every_field() {
+        let (c, d) = gateway("home");
+        let fake = Fake { gateways: vec![c], details: vec![d], sizes: Some(Default::default()) };
+        let value = serde_json::to_value(block_on(status(&fake, None)).unwrap()).unwrap();
+        for key in
+            ["container", "state", "health", "image", "digest", "version", "pin", "revision", "volumes", "warnings"]
+        {
+            assert!(value.get(key).is_some(), "missing {key}");
+        }
+    }
+
+    #[test]
+    fn sizes_read_as_a_person_would_write_them() {
+        assert_eq!(human_size(512), "512 B");
+        assert_eq!(human_size(1536), "1.5 KB");
+        assert_eq!(human_size(9 * 1024 * 1024 * 1024), "9.0 GB");
+    }
+}
