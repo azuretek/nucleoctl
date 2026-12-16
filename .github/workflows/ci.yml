@@ -105,7 +105,7 @@ jobs:
     # that changes the image name, its labels, its health check or how its config is written fails here.
     needs: build
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 30
     env:
       NUCLEOCTL: ./nucleoctl-x86_64-unknown-linux-musl
       # Read by nucleoctl to look up the newest release without the anonymous rate limit.
@@ -120,16 +120,26 @@ jobs:
           "$NUCLEOCTL" install
           test -z "$(docker ps -aq)" || { echo "the plan created a container" >&2; exit 1; }
           test -z "$(docker volume ls -q)" || { echo "the plan created a volume" >&2; exit 1; }
-      - name: install --apply
+      - name: find the two newest releases
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          "$NUCLEOCTL" install --apply | tee install.log
+          version() { gh release view "$1" -R azuretek/nucleo --json body -q .body | sed -n 's/^Image: `[^`]*:\([^`]*\)`.*/\1/p' | head -1; }
+          tags=$(gh release list -R azuretek/nucleo --limit 2 --exclude-drafts --json tagName -q '.[].tagName')
+          newest=$(version "$(echo "$tags" | sed -n 1p)"); older=$(version "$(echo "$tags" | sed -n 2p)")
+          test -n "$newest" && test -n "$older" || { echo "could not read the two newest releases" >&2; exit 1; }
+          echo "NEWEST=$newest" >> "$GITHUB_ENV"; echo "OLDER=$older" >> "$GITHUB_ENV"
+          echo "older $older, newest $newest"
+      - name: install --apply, one release behind
+        run: |
+          "$NUCLEOCTL" install --version "$OLDER" --apply | tee install.log
           echo "TOKEN=$(tail -1 install.log)" >> "$GITHUB_ENV"
       - name: the install is healthy, holds its token and refuses a second install
         run: |
           echo "::add-mask::$TOKEN"
           "$NUCLEOCTL" status --json > status.json
           jq . status.json
-          jq -e '.state == "running" and .health == "healthy" and .version == (.image | split(":") | last) and (.pin | length > 0) and (.volumes[0].name == "nucleo-state")' status.json
+          jq -e --arg v "$OLDER" '.state == "running" and .health == "healthy" and .version == $v and (.pin | length > 0) and (.volumes[0].name == "nucleo-state")' status.json
           [ "$("$NUCLEOCTL" token)" = "$TOKEN" ] || { echo "token does not print the installed token" >&2; exit 1; }
           if docker inspect nucleo-gateway | grep -qF "$TOKEN"; then echo "the token is in the container's config" >&2; exit 1; fi
           code=$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:18789/)
@@ -139,6 +149,31 @@ jobs:
             echo "a wrong token signed in" >&2; exit 1
           fi
           if "$NUCLEOCTL" install --apply; then echo "a second install did not refuse" >&2; exit 1; fi
+      - name: update to the newest release, then roll back, with the state put back
+        run: |
+          healthy_at() {
+            "$NUCLEOCTL" status --json | jq -e --arg v "$1" '.state == "running" and .health == "healthy" and .version == $v' > /dev/null \
+              || { echo "expected a healthy $1" >&2; "$NUCLEOCTL" status; exit 1; }
+            docker exec nucleo-gateway node dist/index.js gateway call health --json > /dev/null
+          }
+          state=$("$NUCLEOCTL" status --json | jq -r '.volumes[0].destination')
+          docker exec nucleo-gateway touch "$state/made-before-update"
+          "$NUCLEOCTL" update
+          "$NUCLEOCTL" update --apply
+          healthy_at "$NEWEST"
+          [ "$("$NUCLEOCTL" token)" = "$TOKEN" ] || { echo "the update changed the token" >&2; exit 1; }
+          if "$NUCLEOCTL" update --apply; then echo "an update to the running release did not refuse" >&2; exit 1; fi
+          docker exec nucleo-gateway touch "$state/made-after-update"
+          "$NUCLEOCTL" rollback
+          "$NUCLEOCTL" rollback --apply
+          healthy_at "$OLDER"
+          docker exec nucleo-gateway test -f "$state/made-before-update"
+          if docker exec nucleo-gateway test -e "$state/made-after-update"; then echo "rollback did not put the state back" >&2; exit 1; fi
+          test -z "$(docker ps -aq --filter name=nucleo-gateway-previous)" || { echo "rollback left the kept container" >&2; exit 1; }
+      - name: an update that never gets healthy rolls back by itself
+        run: |
+          if "$NUCLEOCTL" update --image busybox:1.37 --health-deadline 120 --apply; then echo "a broken update succeeded" >&2; exit 1; fi
+          "$NUCLEOCTL" status --json | jq -e --arg v "$OLDER" '.state == "running" and .health == "healthy" and .version == $v'
       - name: gateway log on failure
         if: failure()
         run: docker logs nucleo-gateway 2>&1 | tail -50

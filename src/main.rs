@@ -9,6 +9,7 @@ mod install;
 mod release;
 mod runtime;
 mod status;
+mod update;
 
 use std::ffi::OsStr;
 use std::path::Path;
@@ -62,6 +63,43 @@ enum Command {
         #[arg(long, default_value = install::DEFAULT_VOLUME)]
         volume: String,
         /// Make the install, rather than only printing the plan.
+        #[arg(long)]
+        apply: bool,
+    },
+    /// Move the install to another release, keeping the old one for rollback. Prints the plan; changes nothing
+    /// without --apply.
+    Update {
+        /// The Núcleo release to move to, such as 0.0.1-dev.138. The newest release when omitted.
+        #[arg(long, conflicts_with = "image")]
+        version: Option<String>,
+        /// A full image reference to move to instead of a Núcleo release.
+        #[arg(long)]
+        image: Option<String>,
+        /// The gateway container's name. Found by its image when there is only one.
+        #[arg(long)]
+        container: Option<String>,
+        /// How long the new version has to become healthy, in seconds.
+        #[arg(long, default_value_t = update::DEFAULT_HEALTH_DEADLINE_SECS)]
+        health_deadline: u64,
+        /// Leave a failed update in place for inspection instead of rolling back by itself.
+        #[arg(long)]
+        no_rollback: bool,
+        /// Allow moving to an older release than the one running.
+        #[arg(long)]
+        allow_downgrade: bool,
+        /// Make the update, rather than only printing the plan.
+        #[arg(long)]
+        apply: bool,
+    },
+    /// Return to the release and state from before the last update. Prints the plan; changes nothing without --apply.
+    Rollback {
+        /// The gateway container's name. Found by its image when there is only one.
+        #[arg(long)]
+        container: Option<String>,
+        /// How long the old version has to become healthy, in seconds.
+        #[arg(long, default_value_t = update::DEFAULT_HEALTH_DEADLINE_SECS)]
+        health_deadline: u64,
+        /// Make the rollback, rather than only printing the plan.
         #[arg(long)]
         apply: bool,
     },
@@ -123,11 +161,7 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             let docker = docker::DockerRuntime::connect().await?;
             install::check(&docker, &options).await?;
             if !apply {
-                println!("nucleoctl install will:");
-                for (i, step) in install::plan(&options).iter().enumerate() {
-                    println!("  {}. {step}", i + 1);
-                }
-                println!("Nothing has changed. Run it again with --apply to install.");
+                print_plan("install", "install", &install::plan(&options));
                 return Ok(ExitCode::SUCCESS);
             }
             let installed = install::apply(&docker, &options, &mut |line| println!("{line}")).await?;
@@ -137,12 +171,61 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             println!("{}", installed.token);
             Ok(ExitCode::SUCCESS)
         }
+        Command::Update { version, image, container, health_deadline, no_rollback, allow_downgrade, apply } => {
+            let image = match (image, version) {
+                (Some(image), _) => image,
+                (None, Some(version)) => release::image_for_version(release::DEFAULT_IMAGE_REPO, &version),
+                (None, None) => release::newest_image(release::DEFAULT_RELEASES_REPO)?,
+            };
+            let options = update::UpdateOptions {
+                container,
+                image,
+                health_deadline: std::time::Duration::from_secs(health_deadline),
+                auto_rollback: !no_rollback,
+                allow_downgrade,
+            };
+            let docker = docker::DockerRuntime::connect().await?;
+            if !apply {
+                let prepared = update::prepare(&docker, &options).await?;
+                print_plan("update", "update", &update::plan_update(&prepared, &options));
+                return Ok(ExitCode::SUCCESS);
+            }
+            let updated = update::apply_update(&docker, &options, &mut |line| println!("{line}")).await?;
+            println!();
+            println!(
+                "Updated from {} to {}. nucleoctl rollback returns to the old version and state.",
+                updated.from.as_deref().unwrap_or("an unknown version"),
+                updated.to.as_deref().unwrap_or("an unknown version")
+            );
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Rollback { container, health_deadline, apply } => {
+            let docker = docker::DockerRuntime::connect().await?;
+            let plan = update::prepare_rollback(&docker, container.as_deref()).await?;
+            if !apply {
+                print_plan("rollback", "roll back", &update::plan_rollback(&plan));
+                return Ok(ExitCode::SUCCESS);
+            }
+            let deadline = std::time::Duration::from_secs(health_deadline);
+            update::apply_rollback(&docker, &plan, deadline, &mut |line| println!("{line}")).await?;
+            println!();
+            println!("Rolled back.");
+            Ok(ExitCode::SUCCESS)
+        }
         Command::Token { container } => {
             let docker = docker::DockerRuntime::connect().await?;
             println!("{}", install::token(&docker, container.as_deref()).await?);
             Ok(ExitCode::SUCCESS)
         }
     }
+}
+
+fn print_plan(command: &str, verb: &str, steps: &[String]) {
+    println!("nucleoctl {command} will:");
+    for (i, step) in steps.iter().enumerate() {
+        println!("  {}. {step}", i + 1);
+    }
+    println!("Nothing has changed. Run it again with --apply to {verb}.");
 }
 
 #[cfg(test)]

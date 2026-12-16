@@ -2,7 +2,7 @@
 
 A command-line tool for running [Núcleo](https://github.com/azuretek/nucleo) at home: install it, check on it, update it, roll it back, and back it up, with nothing to install but Docker and this one binary.
 
-**Status: early development.** `install`, `status` and `token` work; the rest is tracked in this repo's issues.
+**Status: early development.** `install`, `status`, `token`, `update` and `rollback` work; backup is tracked in this repo's issues.
 
 ## Usage
 
@@ -36,6 +36,29 @@ Options: `--listen ADDRESS` (default `127.0.0.1`), `--port PORT` (default `18789
 
 By default the Control UI listens on this machine only. To reach it from elsewhere, put it behind something that adds TLS rather than opening the port: `tailscale serve 18789` on a tailnet, or a reverse proxy such as Caddy with a certificate. Add the address you will use to the gateway's `gateway.controlUi.allowedOrigins`. `--listen 0.0.0.0` publishes it to your whole network over plain HTTP; anyone who reaches it still needs the token.
 
+### Update and roll back
+
+```
+$ nucleoctl update
+nucleoctl update will:
+  1. Pull ghcr.io/azuretek/nucleo-gateway:0.0.1-dev.138 (from 0.0.1-dev.137 to 0.0.1-dev.138)
+  2. Stop nucleo-gateway; the gateway is down from here until the new one is healthy
+  3. Copy the state volume nucleo-state into nucleo-state-previous while it is stopped
+  4. Keep the old container as nucleo-gateway-previous, stopped, for rollback
+  5. Create nucleo-gateway from ghcr.io/azuretek/nucleo-gateway:0.0.1-dev.138 with the same port, volume and settings
+  6. Start it, wait up to 15 minutes for its health check, then check its version and that it answers
+  7. If it fails, roll back by itself: the old container and the state as it was before the update
+Nothing has changed. Run it again with --apply to update.
+```
+
+`update` moves to the newest release, or the one `--version` names. It works only on an install `nucleoctl install` made, refuses the release already running, and refuses an older one unless you pass `--allow-downgrade`.
+
+It keeps one generation for rollback: the old container, stopped, and a copy of the state taken while the gateway was stopped. The copy needs as much free disk as the state itself. The next update replaces them.
+
+If the new version's health check fails, the container stops, or `--health-deadline` (900 seconds by default; a first start can be slow while the gateway checks its database) passes, `update` rolls back by itself and exits `1`. Pass `--no-rollback` to leave a failed update in place for inspection.
+
+`nucleoctl rollback --apply` returns to the old container and puts the state back as it was before the update, so anything changed since is lost. It also finishes an update that was interrupted partway, for example by Ctrl-C.
+
 ### Status
 
 ```
@@ -59,8 +82,8 @@ Exit codes: `0` success, `1` an error (no install found, Docker unreachable), `2
 | `nucleoctl status` | Shows the running gateway: container state, image and digest, Núcleo version, health, and the state volume |
 | `nucleoctl install` | Sets up a home install on Docker and prints the Control UI address |
 | `nucleoctl token` | Prints the gateway's sign-in token |
-| `nucleoctl update <version>` | Backs up, moves to a new release, and rolls back on its own if the new one is not healthy |
-| `nucleoctl rollback` | Returns to the release that ran before |
+| `nucleoctl update` | Moves to a new release, keeping the old one, and rolls back on its own if the new one is not healthy |
+| `nucleoctl rollback` | Returns to the release and state from before the last update |
 | `nucleoctl backup` / `restore` | Writes and restores a consistent copy of the gateway's state |
 
 Every command that changes something prints its plan and changes nothing unless you pass `--apply`.
@@ -69,7 +92,7 @@ Every command that changes something prints its plan and changes nothing unless 
 
 `nucleoctl` does not run Núcleo itself. Núcleo runs as the `nucleo-gateway` container image, and `nucleoctl` manages that container through the Docker API. Commands are written against a runtime interface with Docker as the first backend, so a Kubernetes backend can follow. Installed as `kubectl-nucleo`, the same binary will work as a kubectl plugin (`kubectl nucleo <command>`) once that backend exists.
 
-`nucleoctl` relies on three things from a Núcleo release: the `nucleo-gateway` image name, the image's labels (`org.opencontainers.image.version`, `org.opencontainers.image.revision` and `nucleo.pin`), and the image's own Docker health check. `install` also relies on the image's `node dist/index.js` command line for writing config and checking sign-in. CI installs the newest published release on a clean runner and checks it with `status` and `token`, so a release that changes any of them fails here.
+`nucleoctl` relies on three things from a Núcleo release: the `nucleo-gateway` image name, the image's labels (`org.opencontainers.image.version`, `org.opencontainers.image.revision` and `nucleo.pin`), and the image's own Docker health check. `install` also relies on the image's `node dist/index.js` command line for writing config and checking sign-in. CI installs the second-newest published release on a clean runner, updates it to the newest, rolls it back, and checks each step with `status` and `token`, so a release that changes any of them fails here.
 
 ## Platforms
 

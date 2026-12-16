@@ -37,6 +37,20 @@ pub struct ContainerDetail {
     pub started_at: Option<String>,
     pub image_labels: BTreeMap<String, String>,
     pub volumes: Vec<VolumeMount>,
+    /// The container's own labels, which include those it inherited from its image.
+    pub labels: BTreeMap<String, String>,
+    /// The command the container runs (its `Cmd`).
+    pub command: Vec<String>,
+    /// The first published port, when there is one.
+    pub port: Option<PortMapping>,
+}
+
+/// A container port published on a host address and port.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct PortMapping {
+    pub listen: String,
+    pub host_port: u16,
+    pub container_port: u16,
 }
 
 /// A short-lived container that runs one command to completion against a volume, then is removed.
@@ -45,8 +59,10 @@ pub struct OneOff {
     pub image: String,
     /// Replaces the image's entrypoint, so `command` is the whole command line.
     pub command: Vec<String>,
-    /// A named volume and where it is mounted, when the command needs the state.
-    pub volume: Option<VolumeMount>,
+    /// Named volumes and where each is mounted.
+    pub volumes: Vec<VolumeMount>,
+    /// The user to run as, such as `0:0`; the image's own user when `None`.
+    pub user: Option<String>,
     /// Files copied into the container before it starts, as (absolute path, content): how a secret reaches the
     /// command without appearing on its command line or in its environment.
     pub files: Vec<(String, Vec<u8>)>,
@@ -91,6 +107,8 @@ pub trait Runtime {
     async fn run_once(&self, spec: &OneOff) -> anyhow::Result<RunOutput>;
     async fn create_gateway(&self, spec: &GatewaySpec) -> anyhow::Result<()>;
     async fn start(&self, name: &str) -> anyhow::Result<()>;
+    async fn stop(&self, name: &str) -> anyhow::Result<()>;
+    async fn rename(&self, name: &str, new_name: &str) -> anyhow::Result<()>;
     /// Stops and removes a container, whatever its state.
     async fn remove_container(&self, name: &str) -> anyhow::Result<()>;
     /// Runs a command inside a running container; `env` is set for that command alone.

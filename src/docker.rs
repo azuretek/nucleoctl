@@ -15,13 +15,13 @@ use bollard::models::{
 use bollard::query_parameters::{
     CreateContainerOptionsBuilder, CreateImageOptionsBuilder, DataUsageOptionsBuilder,
     DownloadFromContainerOptionsBuilder, ListContainersOptionsBuilder, LogsOptionsBuilder,
-    RemoveContainerOptionsBuilder, RemoveVolumeOptions, StartContainerOptions, UploadToContainerOptionsBuilder,
-    WaitContainerOptions,
+    RemoveContainerOptionsBuilder, RemoveVolumeOptions, RenameContainerOptionsBuilder, StartContainerOptions,
+    StopContainerOptionsBuilder, UploadToContainerOptionsBuilder, WaitContainerOptions,
 };
 use futures_util::{StreamExt, TryStreamExt};
 
 use crate::runtime::{
-    Container, ContainerDetail, GatewaySpec, OneOff, RunOutput, Runtime, VolumeMount, is_gateway_image,
+    Container, ContainerDetail, GatewaySpec, OneOff, PortMapping, RunOutput, Runtime, VolumeMount, is_gateway_image,
 };
 
 /// Seconds as the Docker API counts health check durations, in nanoseconds.
@@ -69,7 +69,18 @@ impl Runtime for DockerRuntime {
             Err(err) => return Err(err).with_context(|| format!("inspecting container {name}")),
         };
         let state = inspect.state.unwrap_or_default();
-        let image = inspect.config.and_then(|c| c.image).unwrap_or_default();
+        let config = inspect.config.unwrap_or_default();
+        let image = config.image.clone().unwrap_or_default();
+        let port = inspect.host_config.and_then(|h| h.port_bindings).and_then(|ports| {
+            ports.into_iter().find_map(|(key, bindings)| {
+                let binding = bindings?.into_iter().next()?;
+                Some(PortMapping {
+                    listen: binding.host_ip.filter(|ip| !ip.is_empty()).unwrap_or_else(|| "0.0.0.0".into()),
+                    host_port: binding.host_port?.parse().ok()?,
+                    container_port: key.split('/').next()?.parse().ok()?,
+                })
+            })
+        });
         let image_id = inspect.image.unwrap_or_default();
         let image_inspect = self
             .docker
@@ -100,6 +111,9 @@ impl Runtime for DockerRuntime {
             started_at: state.started_at.filter(|s| !s.starts_with("0001-")),
             image_labels: image_inspect.config.and_then(|c| c.labels).unwrap_or_default().into_iter().collect(),
             volumes,
+            labels: config.labels.unwrap_or_default().into_iter().collect(),
+            command: config.cmd.unwrap_or_default(),
+            port,
         }))
     }
 
@@ -162,10 +176,11 @@ impl Runtime for DockerRuntime {
     async fn run_once(&self, spec: &OneOff) -> anyhow::Result<RunOutput> {
         let body = ContainerCreateBody {
             image: Some(spec.image.clone()),
+            user: spec.user.clone(),
             entrypoint: Some(spec.command.clone()),
             cmd: Some(vec![]),
             host_config: Some(HostConfig {
-                binds: spec.volume.as_ref().map(|v| vec![format!("{}:{}", v.name, v.destination)]),
+                binds: Some(spec.volumes.iter().map(|v| format!("{}:{}", v.name, v.destination)).collect()),
                 cap_drop: Some(vec!["NET_RAW".into(), "NET_ADMIN".into()]),
                 security_opt: Some(vec!["no-new-privileges:true".into()]),
                 ..Default::default()
@@ -252,6 +267,18 @@ impl Runtime for DockerRuntime {
             .await
             .with_context(|| format!("starting {name}"))?;
         Ok(())
+    }
+
+    async fn stop(&self, name: &str) -> anyhow::Result<()> {
+        // The gateway's own shutdown flushes its state; a minute is far more than it needs.
+        let options = StopContainerOptionsBuilder::new().t(60).build();
+        self.docker.stop_container(name, Some(options)).await.with_context(|| format!("stopping {name}"))?;
+        Ok(())
+    }
+
+    async fn rename(&self, name: &str, new_name: &str) -> anyhow::Result<()> {
+        let options = RenameContainerOptionsBuilder::new().name(new_name).build();
+        self.docker.rename_container(name, options).await.with_context(|| format!("renaming {name} to {new_name}"))
     }
 
     async fn remove_container(&self, name: &str) -> anyhow::Result<()> {

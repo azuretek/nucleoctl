@@ -62,7 +62,9 @@ pub async fn status<R: Runtime>(runtime: &R, container: Option<&str>) -> anyhow:
 }
 
 pub async fn find_the_gateway<R: Runtime>(runtime: &R) -> anyhow::Result<String> {
-    let gateways = runtime.gateway_containers().await.context("listing containers")?;
+    let mut gateways = runtime.gateway_containers().await.context("listing containers")?;
+    // The container an update keeps for rollback is not a second install.
+    gateways.retain(|c| !c.name.ends_with(crate::update::PREVIOUS_SUFFIX));
     match gateways.as_slice() {
         [] => bail!(
             "no Núcleo install found: no container runs a nucleo-gateway image. \
@@ -212,6 +214,12 @@ mod tests {
         async fn start(&self, _: &str) -> anyhow::Result<()> {
             unreachable!()
         }
+        async fn stop(&self, _: &str) -> anyhow::Result<()> {
+            unreachable!()
+        }
+        async fn rename(&self, _: &str, _: &str) -> anyhow::Result<()> {
+            unreachable!()
+        }
         async fn remove_container(&self, _: &str) -> anyhow::Result<()> {
             unreachable!()
         }
@@ -240,6 +248,7 @@ mod tests {
                 started_at: Some("2026-12-16T07:10:25Z".into()),
                 image_labels: labels,
                 volumes: vec![VolumeMount { name: "gateway-state".into(), destination: "/state".into() }],
+                ..Default::default()
             },
         )
     }
