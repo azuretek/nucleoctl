@@ -157,7 +157,8 @@ async fn make<R: Runtime>(
         .run_once(&OneOff {
             image: options.image.clone(),
             command: cli(&["config", "set", "--batch-file", BATCH_PATH]),
-            volume: Some(state.clone()),
+            volumes: vec![state.clone()],
+            user: None,
             files: vec![(BATCH_PATH.into(), serde_json::to_vec(&batch)?)],
         })
         .await?;
@@ -199,11 +200,11 @@ async fn make<R: Runtime>(
 }
 
 /// The gateway's own CLI, as the image runs it.
-fn cli(args: &[&str]) -> Vec<String> {
+pub(crate) fn cli(args: &[&str]) -> Vec<String> {
     ["node", "dist/index.js"].iter().chain(args).map(|s| s.to_string()).collect()
 }
 
-fn labels() -> BTreeMap<String, String> {
+pub(crate) fn labels() -> BTreeMap<String, String> {
     BTreeMap::from([(LABEL_MANAGED.into(), "true".into()), (LABEL_VERSION.into(), env!("CARGO_PKG_VERSION").into())])
 }
 
@@ -213,7 +214,8 @@ async fn image_home<R: Runtime>(runtime: &R, image: &str) -> anyhow::Result<Stri
         .run_once(&OneOff {
             image: image.into(),
             command: vec!["sh".into(), "-c".into(), "printf %s \"$HOME\"".into()],
-            volume: None,
+            volumes: vec![],
+            user: None,
             files: vec![],
         })
         .await?;
@@ -224,7 +226,7 @@ async fn image_home<R: Runtime>(runtime: &R, image: &str) -> anyhow::Result<Stri
     Ok(home.to_string())
 }
 
-async fn wait_healthy<R: Runtime>(runtime: &R, name: &str, deadline: Duration) -> anyhow::Result<()> {
+pub(crate) async fn wait_healthy<R: Runtime>(runtime: &R, name: &str, deadline: Duration) -> anyhow::Result<()> {
     let start = Instant::now();
     loop {
         let detail = runtime.container(name).await?.ok_or_else(|| anyhow!("the container {name} disappeared"))?;
@@ -338,6 +340,12 @@ mod tests {
         async fn start(&self, name: &str) -> anyhow::Result<()> {
             self.calls.borrow_mut().push(format!("start {name}"));
             Ok(())
+        }
+        async fn stop(&self, _: &str) -> anyhow::Result<()> {
+            unreachable!()
+        }
+        async fn rename(&self, _: &str, _: &str) -> anyhow::Result<()> {
+            unreachable!()
         }
         async fn remove_container(&self, name: &str) -> anyhow::Result<()> {
             self.calls.borrow_mut().push(format!("remove container {name}"));
