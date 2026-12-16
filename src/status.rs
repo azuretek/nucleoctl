@@ -61,7 +61,7 @@ pub async fn status<R: Runtime>(runtime: &R, container: Option<&str>) -> anyhow:
     Ok(build(detail, |volume| sizes.get(volume).copied().filter(|size| *size >= 0), warnings))
 }
 
-async fn find_the_gateway<R: Runtime>(runtime: &R) -> anyhow::Result<String> {
+pub async fn find_the_gateway<R: Runtime>(runtime: &R) -> anyhow::Result<String> {
     let gateways = runtime.gateway_containers().await.context("listing containers")?;
     match gateways.as_slice() {
         [] => bail!(
@@ -170,7 +170,7 @@ mod tests {
     use std::collections::BTreeMap;
 
     use super::*;
-    use crate::runtime::{Container, VolumeMount};
+    use crate::runtime::{Container, GatewaySpec, OneOff, RunOutput, VolumeMount};
 
     /// A runtime holding fixed answers, so every case here runs without Docker.
     #[derive(Default)]
@@ -189,6 +189,37 @@ mod tests {
         }
         async fn volume_sizes(&self) -> anyhow::Result<BTreeMap<String, i64>> {
             self.sizes.clone().ok_or_else(|| anyhow!("this runtime cannot measure volumes"))
+        }
+        // status never changes anything, so none of these is reached.
+        async fn pull(&self, _: &str, _: &mut dyn FnMut(&str)) -> anyhow::Result<()> {
+            unreachable!()
+        }
+        async fn volume_exists(&self, _: &str) -> anyhow::Result<bool> {
+            unreachable!()
+        }
+        async fn create_volume(&self, _: &str, _: &BTreeMap<String, String>) -> anyhow::Result<()> {
+            unreachable!()
+        }
+        async fn remove_volume(&self, _: &str) -> anyhow::Result<()> {
+            unreachable!()
+        }
+        async fn run_once(&self, _: &OneOff) -> anyhow::Result<RunOutput> {
+            unreachable!()
+        }
+        async fn create_gateway(&self, _: &GatewaySpec) -> anyhow::Result<()> {
+            unreachable!()
+        }
+        async fn start(&self, _: &str) -> anyhow::Result<()> {
+            unreachable!()
+        }
+        async fn remove_container(&self, _: &str) -> anyhow::Result<()> {
+            unreachable!()
+        }
+        async fn exec(&self, _: &str, _: &[String], _: &[String]) -> anyhow::Result<RunOutput> {
+            unreachable!()
+        }
+        async fn read_file(&self, _: &str, _: &str) -> anyhow::Result<Vec<u8>> {
+            unreachable!()
         }
     }
 

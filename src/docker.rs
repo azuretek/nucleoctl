@@ -1,13 +1,31 @@
 //! The Docker runtime: talks to the local Docker Engine API over its socket (a named pipe on Windows), the
 //! same way the `docker` CLI does, honouring `DOCKER_HOST`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
+use std::io::Read as _;
 
-use anyhow::Context;
+use anyhow::{Context, bail};
 use bollard::Docker;
-use bollard::query_parameters::{DataUsageOptionsBuilder, ListContainersOptionsBuilder};
+use bollard::container::LogOutput;
+use bollard::exec::{StartExecOptions, StartExecResults};
+use bollard::models::{
+    ContainerCreateBody, ExecConfig, HealthConfig, HostConfig, PortBinding, RestartPolicy, RestartPolicyNameEnum,
+    VolumeCreateRequest,
+};
+use bollard::query_parameters::{
+    CreateContainerOptionsBuilder, CreateImageOptionsBuilder, DataUsageOptionsBuilder,
+    DownloadFromContainerOptionsBuilder, ListContainersOptionsBuilder, LogsOptionsBuilder,
+    RemoveContainerOptionsBuilder, RemoveVolumeOptions, StartContainerOptions, UploadToContainerOptionsBuilder,
+    WaitContainerOptions,
+};
+use futures_util::{StreamExt, TryStreamExt};
 
-use crate::runtime::{Container, ContainerDetail, Runtime, VolumeMount, is_gateway_image};
+use crate::runtime::{
+    Container, ContainerDetail, GatewaySpec, OneOff, RunOutput, Runtime, VolumeMount, is_gateway_image,
+};
+
+/// Seconds as the Docker API counts health check durations, in nanoseconds.
+const SECOND_NS: i64 = 1_000_000_000;
 
 pub struct DockerRuntime {
     docker: Docker,
@@ -18,7 +36,7 @@ impl DockerRuntime {
     pub async fn connect() -> anyhow::Result<Self> {
         // A missing socket fails while connecting and a stopped engine fails the ping; both get the same hint.
         let unreachable = || format!("cannot reach Docker at {} (is Docker installed and running?)", docker_host());
-        let docker = Docker::connect_with_local_defaults().with_context(unreachable)?;
+        let docker = Docker::connect_with_defaults().with_context(unreachable)?;
         docker.ping().await.with_context(unreachable)?;
         Ok(Self { docker })
     }
@@ -99,4 +117,207 @@ impl Runtime for DockerRuntime {
             })
             .collect())
     }
+
+    async fn pull(&self, image: &str, progress: &mut dyn FnMut(&str)) -> anyhow::Result<()> {
+        let options = CreateImageOptionsBuilder::new().from_image(image).build();
+        let mut stream = self.docker.create_image(Some(options), None, None);
+        while let Some(info) = stream.next().await {
+            let info = info.with_context(|| format!("pulling {image}"))?;
+            if let Some(err) = info.error_detail.and_then(|e| e.message) {
+                bail!("pulling {image}: {err}");
+            }
+            // Per-layer lines carry a layer id; a person needs only the ones about the image as a whole.
+            if let (Some(status), None) = (info.status, info.id) {
+                progress(&status);
+            }
+        }
+        Ok(())
+    }
+
+    async fn volume_exists(&self, name: &str) -> anyhow::Result<bool> {
+        match self.docker.inspect_volume(name).await {
+            Ok(_) => Ok(true),
+            Err(bollard::errors::Error::DockerResponseServerError { status_code: 404, .. }) => Ok(false),
+            Err(err) => Err(err).with_context(|| format!("inspecting volume {name}")),
+        }
+    }
+
+    async fn create_volume(&self, name: &str, labels: &BTreeMap<String, String>) -> anyhow::Result<()> {
+        let request = VolumeCreateRequest {
+            name: Some(name.to_string()),
+            labels: Some(labels.clone().into_iter().collect()),
+            ..Default::default()
+        };
+        self.docker.create_volume(request).await.with_context(|| format!("creating volume {name}"))?;
+        Ok(())
+    }
+
+    async fn remove_volume(&self, name: &str) -> anyhow::Result<()> {
+        self.docker
+            .remove_volume(name, None::<RemoveVolumeOptions>)
+            .await
+            .with_context(|| format!("removing volume {name}"))
+    }
+
+    async fn run_once(&self, spec: &OneOff) -> anyhow::Result<RunOutput> {
+        let body = ContainerCreateBody {
+            image: Some(spec.image.clone()),
+            entrypoint: Some(spec.command.clone()),
+            cmd: Some(vec![]),
+            host_config: Some(HostConfig {
+                binds: spec.volume.as_ref().map(|v| vec![format!("{}:{}", v.name, v.destination)]),
+                cap_drop: Some(vec!["NET_RAW".into(), "NET_ADMIN".into()]),
+                security_opt: Some(vec!["no-new-privileges:true".into()]),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let id = self.docker.create_container(None, body).await.context("creating a one-off container")?.id;
+        let result = async {
+            if !spec.files.is_empty() {
+                let options = UploadToContainerOptionsBuilder::new().path("/").build();
+                self.docker
+                    .upload_to_container(&id, Some(options), bollard::body_full(tar_of(&spec.files)?.into()))
+                    .await?;
+            }
+            self.docker.start_container(&id, None::<StartContainerOptions>).await?;
+            let mut code = 0;
+            let mut wait = self.docker.wait_container(&id, None::<WaitContainerOptions>);
+            while let Some(r) = wait.next().await {
+                match r {
+                    Ok(r) => code = r.status_code,
+                    // A non-zero exit arrives as this error, carrying the code.
+                    Err(bollard::errors::Error::DockerContainerWaitError { code: c, .. }) => code = c,
+                    Err(err) => return Err(anyhow::Error::from(err)),
+                }
+            }
+            let options = LogsOptionsBuilder::new().stdout(true).stderr(true).build();
+            let logs: Vec<LogOutput> = self.docker.logs(&id, Some(options)).try_collect().await?;
+            Ok(collect(code, logs))
+        }
+        .await;
+        let _ = self.remove_container(&id).await;
+        result.with_context(|| format!("running {}", spec.command.join(" ")))
+    }
+
+    async fn create_gateway(&self, spec: &GatewaySpec) -> anyhow::Result<()> {
+        let port = format!("{}/tcp", spec.container_port);
+        let body = ContainerCreateBody {
+            image: Some(spec.image.clone()),
+            cmd: Some(spec.command.clone()),
+            labels: Some(spec.labels.clone().into_iter().collect()),
+            exposed_ports: Some(vec![port.clone()]),
+            // Upstream's compose health check: the image's own waits three minutes before its first check.
+            healthcheck: Some(HealthConfig {
+                test: Some(vec!["CMD".into(), "node".into(), "dist/docker-healthcheck.js".into()]),
+                interval: Some(30 * SECOND_NS),
+                timeout: Some(5 * SECOND_NS),
+                retries: Some(5),
+                start_period: Some(20 * SECOND_NS),
+                ..Default::default()
+            }),
+            host_config: Some(HostConfig {
+                binds: Some(vec![format!("{}:{}", spec.volume.name, spec.volume.destination)]),
+                port_bindings: Some(HashMap::from([(
+                    port,
+                    Some(vec![PortBinding {
+                        host_ip: Some(spec.listen.clone()),
+                        host_port: Some(spec.host_port.to_string()),
+                    }]),
+                )])),
+                restart_policy: Some(RestartPolicy {
+                    name: Some(RestartPolicyNameEnum::UNLESS_STOPPED),
+                    ..Default::default()
+                }),
+                init: Some(true),
+                cap_drop: Some(vec!["NET_RAW".into(), "NET_ADMIN".into()]),
+                security_opt: Some(vec!["no-new-privileges:true".into()]),
+                // Lets the gateway reach model servers on the host, as upstream's compose file does.
+                extra_hosts: Some(vec!["host.docker.internal:host-gateway".into()]),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let options = CreateContainerOptionsBuilder::new().name(&spec.name).build();
+        self.docker
+            .create_container(Some(options), body)
+            .await
+            .with_context(|| format!("creating container {}", spec.name))?;
+        Ok(())
+    }
+
+    async fn start(&self, name: &str) -> anyhow::Result<()> {
+        self.docker
+            .start_container(name, None::<StartContainerOptions>)
+            .await
+            .with_context(|| format!("starting {name}"))?;
+        Ok(())
+    }
+
+    async fn remove_container(&self, name: &str) -> anyhow::Result<()> {
+        let options = RemoveContainerOptionsBuilder::new().force(true).build();
+        self.docker.remove_container(name, Some(options)).await.with_context(|| format!("removing container {name}"))
+    }
+
+    async fn exec(&self, name: &str, command: &[String], env: &[String]) -> anyhow::Result<RunOutput> {
+        let config = ExecConfig {
+            cmd: Some(command.to_vec()),
+            env: Some(env.to_vec()),
+            attach_stdout: Some(true),
+            attach_stderr: Some(true),
+            ..Default::default()
+        };
+        let exec = self.docker.create_exec(name, config).await.with_context(|| format!("exec in {name}"))?;
+        let mut logs = Vec::new();
+        if let StartExecResults::Attached { mut output, .. } =
+            self.docker.start_exec(&exec.id, None::<StartExecOptions>).await?
+        {
+            while let Some(chunk) = output.next().await {
+                logs.push(chunk?);
+            }
+        }
+        let code = self.docker.inspect_exec(&exec.id).await?.exit_code.unwrap_or(-1);
+        Ok(collect(code, logs))
+    }
+
+    async fn read_file(&self, name: &str, path: &str) -> anyhow::Result<Vec<u8>> {
+        let options = DownloadFromContainerOptionsBuilder::new().path(path).build();
+        let chunks: Vec<bytes::Bytes> = self
+            .docker
+            .download_from_container(name, Some(options))
+            .try_collect()
+            .await
+            .with_context(|| format!("reading {path} from {name}"))?;
+        // The API answers with a tar archive holding the one file.
+        let archive: Vec<u8> = chunks.concat();
+        let mut tar = tar::Archive::new(archive.as_slice());
+        let mut entry = tar.entries()?.next().context("the archive Docker returned is empty")??;
+        let mut content = Vec::new();
+        entry.read_to_end(&mut content)?;
+        Ok(content)
+    }
+}
+
+/// A tar archive of the files, readable by any user: the container that reads them is removed right after.
+fn tar_of(files: &[(String, Vec<u8>)]) -> anyhow::Result<Vec<u8>> {
+    let mut archive = tar::Builder::new(Vec::new());
+    for (path, content) in files {
+        let mut header = tar::Header::new_gnu();
+        header.set_size(content.len() as u64);
+        header.set_mode(0o644);
+        header.set_cksum();
+        archive.append_data(&mut header, path.trim_start_matches('/'), content.as_slice())?;
+    }
+    Ok(archive.into_inner()?)
+}
+
+fn collect(code: i64, logs: Vec<LogOutput>) -> RunOutput {
+    let mut out = RunOutput { code, ..Default::default() };
+    for log in logs {
+        match log {
+            LogOutput::StdErr { message } => out.stderr.push_str(&String::from_utf8_lossy(&message)),
+            other => out.stdout.push_str(&String::from_utf8_lossy(&other.into_bytes())),
+        }
+    }
+    out
 }

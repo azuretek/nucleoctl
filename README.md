@@ -2,9 +2,41 @@
 
 A command-line tool for running [Núcleo](https://github.com/azuretek/nucleo) at home: install it, check on it, update it, roll it back, and back it up, with nothing to install but Docker and this one binary.
 
-**Status: early development.** `status` works; the rest is tracked in this repo's issues.
+**Status: early development.** `install`, `status` and `token` work; the rest is tracked in this repo's issues.
 
 ## Usage
+
+### Install
+
+```
+$ nucleoctl install
+nucleoctl install will:
+  1. Pull ghcr.io/azuretek/nucleo-gateway:0.0.1-dev.137
+  2. Create the volume nucleo-state for the gateway's state
+  3. Write the gateway's config into it: local mode, sign-in with a new random token, and the Control UI allowed from http://localhost:18789, http://127.0.0.1:18789
+  4. Create the container nucleo-gateway: published on 127.0.0.1:18789, restarted unless stopped, NET_RAW and NET_ADMIN dropped, no new privileges, no Docker socket
+  5. Start it and wait up to 5 minutes for its health check
+  6. Check that the new token signs in, then print the Control UI address and the token
+Nothing has changed. Run it again with --apply to install.
+
+$ nucleoctl install --apply
+...
+Núcleo is running. Open the Control UI at http://localhost:18789/
+Sign in with this token (nucleoctl token prints it again):
+<64 hex characters>
+```
+
+`install` takes the newest Núcleo release unless you pass `--version` (or `--image` for any image reference). It refuses when a gateway, a container by the name, or a volume by the name already exists, so it never writes over a gateway's state. If a step fails, it removes the volume and container that run created.
+
+The token is stored only in the gateway's config inside the state volume, never in the container's environment, so `docker inspect` does not show it. `nucleoctl token` prints it again.
+
+Options: `--listen ADDRESS` (default `127.0.0.1`), `--port PORT` (default `18789`), `--name NAME` (default `nucleo-gateway`), `--volume NAME` (default `nucleo-state`). Looking up the newest release uses GitHub's API, which allows 60 anonymous requests an hour; set `GITHUB_TOKEN` to lift that.
+
+### Remote access
+
+By default the Control UI listens on this machine only. To reach it from elsewhere, put it behind something that adds TLS rather than opening the port: `tailscale serve 18789` on a tailnet, or a reverse proxy such as Caddy with a certificate. Add the address you will use to the gateway's `gateway.controlUi.allowedOrigins`. `--listen 0.0.0.0` publishes it to your whole network over plain HTTP; anyone who reaches it still needs the token.
+
+### Status
 
 ```
 $ nucleoctl status
@@ -13,19 +45,20 @@ State      running, healthy (started 2026-12-16T08:04:22Z)
 Image      ghcr.io/azuretek/nucleo-gateway:0.0.1-dev.137
 Digest     ghcr.io/azuretek/nucleo-gateway@sha256:2619c285...
 Version    0.0.1-dev.137 (pin v2026.12.12, revision 20180f7e05ca)
-Volume     gateway-state -> /state (3.2 MB)
+Volume     nucleo-state -> /state (3.2 MB)
 ```
 
 `status` finds the gateway by its image when there is only one; pass `--container NAME` to pick one, and `--json` for scripts. It reaches Docker the way the `docker` CLI does, honouring `DOCKER_HOST`.
 
 Exit codes: `0` success, `1` an error (no install found, Docker unreachable), `2` a usage error, `3` the gateway was found but is not running and healthy.
 
-## What it will do
+## Commands
 
 | Command | What it does |
 |---|---|
 | `nucleoctl status` | Shows the running gateway: container state, image and digest, Núcleo version, health, and the state volume |
 | `nucleoctl install` | Sets up a home install on Docker and prints the Control UI address |
+| `nucleoctl token` | Prints the gateway's sign-in token |
 | `nucleoctl update <version>` | Backs up, moves to a new release, and rolls back on its own if the new one is not healthy |
 | `nucleoctl rollback` | Returns to the release that ran before |
 | `nucleoctl backup` / `restore` | Writes and restores a consistent copy of the gateway's state |
@@ -36,11 +69,11 @@ Every command that changes something prints its plan and changes nothing unless 
 
 `nucleoctl` does not run Núcleo itself. Núcleo runs as the `nucleo-gateway` container image, and `nucleoctl` manages that container through the Docker API. Commands are written against a runtime interface with Docker as the first backend, so a Kubernetes backend can follow. Installed as `kubectl-nucleo`, the same binary will work as a kubectl plugin (`kubectl nucleo <command>`) once that backend exists.
 
-`nucleoctl` relies on three things from a Núcleo release: the `nucleo-gateway` image name, the image's labels (`org.opencontainers.image.version`, `org.opencontainers.image.revision` and `nucleo.pin`), and the image's own Docker health check. CI starts the newest published gateway and reads it with `status`, so a release that changes any of them fails here.
+`nucleoctl` relies on three things from a Núcleo release: the `nucleo-gateway` image name, the image's labels (`org.opencontainers.image.version`, `org.opencontainers.image.revision` and `nucleo.pin`), and the image's own Docker health check. `install` also relies on the image's `node dist/index.js` command line for writing config and checking sign-in. CI installs the newest published release on a clean runner and checks it with `status` and `token`, so a release that changes any of them fails here.
 
 ## Platforms
 
-Release builds are planned for Linux (x86_64 and arm64), macOS (Apple silicon and Intel) and Windows (x86_64 and arm64), each built and tested on its own platform.
+Dev pre-releases are built for Linux (x86_64 and arm64), macOS (Apple silicon and Intel) and Windows (x86_64 and arm64), each built and tested on its own platform. The gateway image is Linux only, so on macOS and Windows it runs under Docker Desktop.
 
 ## Building
 
