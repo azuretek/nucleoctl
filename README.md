@@ -16,19 +16,18 @@ nucleoctl install will:
   3. Write the gateway's config into it: local mode, sign-in with a new random token, and the Control UI allowed from http://localhost:18789, http://127.0.0.1:18789
   4. Create the container nucleo-gateway: published on 127.0.0.1:18789, restarted unless stopped, NET_RAW and NET_ADMIN dropped, no new privileges, no Docker socket
   5. Start it and wait up to 5 minutes for its health check
-  6. Check that the new token signs in, then print the Control UI address and the token
+  6. Check that the new token signs in, then print the Control UI address
 Nothing has changed. Run it again with --apply to install.
 
 $ nucleoctl install --apply
 ...
 Núcleo is running. Open the Control UI at http://localhost:18789/
-Sign in with this token (nucleoctl token prints it again):
-<64 hex characters>
+Sign in with the gateway's token, which nucleoctl token prints.
 ```
 
 `install` takes the newest Núcleo release unless you pass `--version` (or `--image` for any image reference). It refuses when a gateway, a container by the name, or a volume by the name already exists, so it never writes over a gateway's state. If a step fails, it removes the volume and container that run created.
 
-The token is stored only in the gateway's config inside the state volume, never in the container's environment, so `docker inspect` does not show it. `nucleoctl token` prints it again.
+The token is stored only in the gateway's config inside the state volume, never in the container's environment, so `docker inspect` does not show it. No command prints it except `nucleoctl token`, which exists to hand it to you, so it does not end up in a terminal log or a CI log by accident.
 
 Options: `--listen ADDRESS` (default `127.0.0.1`), `--port PORT` (default `18789`), `--name NAME` (default `nucleo-gateway`), `--volume NAME` (default `nucleo-state`). Looking up the newest release uses GitHub's API, which allows 60 anonymous requests an hour; set `GITHUB_TOKEN` to lift that.
 

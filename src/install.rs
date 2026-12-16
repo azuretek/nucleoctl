@@ -92,7 +92,7 @@ pub fn plan(options: &Options) -> Vec<String> {
             options.name, options.listen, options.port
         ),
         "Start it and wait up to 5 minutes for its health check".into(),
-        "Check that the new token signs in, then print the Control UI address and the token".into(),
+        "Check that the new token signs in, then print the Control UI address".into(),
     ];
     if !options.is_loopback() {
         steps.push(format!(
@@ -106,7 +106,6 @@ pub fn plan(options: &Options) -> Vec<String> {
 #[derive(Debug)]
 pub struct Installed {
     pub url: String,
-    pub token: String,
 }
 
 /// Makes the install. Anything this run created is removed again if a later step fails.
@@ -196,7 +195,7 @@ async fn make<R: Runtime>(
             signed_in.stdout.trim()
         );
     }
-    Ok(Installed { url: options.url(), token })
+    Ok(Installed { url: options.url() })
 }
 
 /// The gateway's own CLI, as the image runs it.
@@ -379,8 +378,17 @@ mod tests {
         tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap().block_on(future)
     }
 
+    /// The token the install wrote into the gateway's config.
+    fn written_token(fake: &Fake) -> String {
+        let one_offs = fake.one_offs.borrow();
+        let config = one_offs.iter().find(|o| o.command.contains(&"config".to_string())).unwrap();
+        let batch: serde_json::Value = serde_json::from_slice(&config.files[0].1).unwrap();
+        let op = batch.as_array().unwrap().iter().find(|op| op["path"] == "gateway.auth.token").unwrap();
+        op["value"].as_str().unwrap().to_string()
+    }
+
     #[test]
-    fn installs_in_order_and_proves_the_token_it_prints() {
+    fn installs_in_order_and_never_says_the_token() {
         let fake = healthy();
         let mut said = Vec::new();
         let installed = block_on(apply(&fake, &options(), &mut |s| said.push(s.to_string()))).unwrap();
@@ -396,30 +404,25 @@ mod tests {
             ]
         );
         assert_eq!(installed.url, "http://localhost:18789/");
-        assert_eq!(installed.token.len(), 64);
-        assert!(installed.token.chars().all(|c| c.is_ascii_hexdigit()));
+        let token = written_token(&fake);
+        assert_eq!(token.len(), 64);
+        assert!(token.chars().all(|c| c.is_ascii_hexdigit()));
         assert!(said.iter().any(|s| s == "  Pull complete"), "{said:?}");
+        assert!(!said.iter().any(|s| s.contains(&token)), "the progress output carries the token");
+        assert!(!format!("{installed:?}").contains(&token), "the result carries the token");
     }
 
     #[test]
     fn the_token_goes_into_a_file_never_onto_a_command_line_or_into_the_environment() {
         let fake = healthy();
-        let installed = block_on(apply(&fake, &options(), &mut |_| {})).unwrap();
+        block_on(apply(&fake, &options(), &mut |_| {})).unwrap();
+        let token = written_token(&fake);
         let one_offs = fake.one_offs.borrow();
         let config = one_offs.iter().find(|o| o.command.contains(&"config".to_string())).unwrap();
-        assert!(!config.command.iter().any(|a| a.contains(&installed.token)), "{:?}", config.command);
-        let (path, body) = &config.files[0];
-        assert_eq!(path, BATCH_PATH);
-        let batch: serde_json::Value = serde_json::from_slice(body).unwrap();
-        assert!(
-            batch
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|op| op["path"] == "gateway.auth.token" && op["value"] == installed.token.as_str())
-        );
+        assert!(!config.command.iter().any(|a| a.contains(&token)), "{:?}", config.command);
+        assert_eq!(config.files[0].0, BATCH_PATH);
         let spec = fake.created.borrow().clone().unwrap();
-        assert!(!spec.command.iter().any(|a| a.contains(&installed.token)));
+        assert!(!spec.command.iter().any(|a| a.contains(&token)));
         assert_eq!(spec.volume.destination, "/srv/app/.openclaw", "state lives under the image user's home");
     }
 
