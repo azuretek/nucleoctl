@@ -80,6 +80,22 @@ $ nucleoctl update --image nucleo-gateway:0.0.1-dev.140-local --adopt --no-state
 $ printf 'API_KEY=%s\n' "$NEW_KEY" | nucleoctl update --image nucleo-gateway:0.0.1-dev.140-local --env-file - --apply
 ```
 
+### Run it detached
+
+An update restarts the gateway, so an assistant running in that gateway that starts one is stopped by it. `--detach` (with `--apply`, on `update` or `rollback`) starts the work in a process of its own that outlives the caller and returns once it is running; standard input, such as an `--env-file -`, is handed to it. On Linux as root with systemd, the run gets a systemd scope of its own, so stopping the service that started it does not stop the run.
+
+Each run keeps a log and a state file under nucleoctl's state folder (`$XDG_STATE_HOME/nucleoctl` or `~/.local/state/nucleoctl` on Linux, `~/Library/Application Support/nucleoctl` on macOS, `%LOCALAPPDATA%\nucleoctl` on Windows, or `NUCLEOCTL_STATE_DIR`). The state reads `running`, then `done` or `failed: <reason>`; a run killed before it could say how it ended reads as failed. One run at a time: a second is refused while one is going.
+
+```
+$ nucleoctl update --adopt --no-state-backup --apply --detach
+Started detached run 20261217T231530Z-1a2b.
+Log:   /root/.local/state/nucleoctl/runs/20261217T231530Z-1a2b/log
+State: /root/.local/state/nucleoctl/runs/20261217T231530Z-1a2b/state
+nucleoctl status --run 20261217T231530Z-1a2b shows how it is going.
+```
+
+`nucleoctl status` shows the last run under the gateway, and `nucleoctl status --run ID` shows one run, exiting `0` when it is done, `1` when it failed and `4` while it is still going.
+
 ### Status
 
 ```

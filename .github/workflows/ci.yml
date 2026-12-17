@@ -253,6 +253,31 @@ jobs:
           at "$OLDER"
           [ "$(inside 'printf %s "$EXAMPLE_SECRET"')" = carried-over ] || { echo "rollback did not return the old environment" >&2; exit 1; }
           reaches
+          # Detached: the run outlives its caller, holds the run lock, and records how it ended.
+          export NUCLEOCTL_STATE_DIR="$RUNNER_TEMP/nucleoctl"
+          run_of() { sed -n 's/^Started detached run \(.*\)\.$/\1/p' <<< "$1"; }
+          settle() {
+            local deadline=$(( $(date +%s) + 900 ))
+            while grep -qx 'starting\|running' "$NUCLEOCTL_STATE_DIR/runs/$1/state"; do
+              [ "$(date +%s)" -lt "$deadline" ] || { echo "run $1 never ended" >&2; exit 1; }
+              sleep 5
+            done
+            cat "$NUCLEOCTL_STATE_DIR/runs/$1/state"
+          }
+          id=$(run_of "$("$NUCLEOCTL" update --image "$local_image" --adopt --no-state-backup --health-deadline 600 --apply --detach)")
+          if "$NUCLEOCTL" rollback --apply --detach; then echo "a second detached run started" >&2; exit 1; fi
+          [ "$(settle "$id")" = done ] || { cat "$NUCLEOCTL_STATE_DIR/runs/$id/log" >&2; exit 1; }
+          "$NUCLEOCTL" status --run "$id" > /dev/null
+          [ "$("$NUCLEOCTL" status --json | jq -r '.last_run.id + " " + .last_run.state')" = "$id done" ] || { echo "status does not show the last run" >&2; exit 1; }
+          at "$NEWEST"
+          reaches
+          id=$(run_of "$("$NUCLEOCTL" update --image busybox:1.37 --adopt --no-state-backup --health-deadline 120 --apply --detach)")
+          state=$(settle "$id")
+          [[ "$state" == "failed: the update failed and was rolled back"* ]] || { echo "$state" >&2; cat "$NUCLEOCTL_STATE_DIR/runs/$id/log" >&2; exit 1; }
+          grep -q '^Rolling back' "$NUCLEOCTL_STATE_DIR/runs/$id/log" || { echo "the log does not show the rollback" >&2; exit 1; }
+          if "$NUCLEOCTL" status --run "$id" > /dev/null; then echo "a failed run reported success" >&2; exit 1; fi
+          at "$NEWEST"
+          reaches
           test -z "$(docker ps -aq --filter name=-previous)" || { echo "a kept container was left behind" >&2; exit 1; }
       - name: gateway log on failure
         if: failure()
