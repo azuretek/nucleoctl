@@ -102,15 +102,17 @@ jobs:
 
   integration:
     # A real install of the newest Núcleo release on a clean runner, then status and token against it: a release
-    # that changes the image name, its labels, its health check or how its config is written fails here.
+    # that changes the image name, its labels, its health check or how its config is written fails here. It ends
+    # by adopting a gateway Docker Compose made, the way a household runs one.
     needs: build
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 45
     env:
       NUCLEOCTL: ./nucleoctl-x86_64-unknown-linux-musl
       # Read by nucleoctl to look up the newest release without the anonymous rate limit.
       GITHUB_TOKEN: ${{ github.token }}
     steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: nucleoctl-x86_64-unknown-linux-musl
@@ -178,6 +180,60 @@ jobs:
         run: |
           if "$NUCLEOCTL" update --image busybox:1.37 --health-deadline 120 --apply; then echo "a broken update succeeded" >&2; exit 1; fi
           "$NUCLEOCTL" status --json | jq -e --arg v "$OLDER" '.state == "running" and .health == "healthy" and .version == $v'
+      - name: adopt a gateway Docker Compose made, update it to a local build, and roll back
+        working-directory: ci/adopt
+        env:
+          NUCLEOCTL: ${{ github.workspace }}/nucleoctl-x86_64-unknown-linux-musl
+        run: |
+          # Remove the install the steps above made, so the name is free.
+          docker rm -f nucleo-gateway nucleo-gateway-previous > /dev/null
+          docker volume rm -f nucleo-state nucleo-state-previous > /dev/null
+          export STATE_DIR="$RUNNER_TEMP/state"
+          mkdir -p "$STATE_DIR" && sudo chown 1000:1000 "$STATE_DIR"
+          docker compose -p adopt build -q gateway
+          docker build -q --build-arg BASE="ghcr.io/azuretek/nucleo-gateway:$NEWEST" -t "nucleo-gateway:$NEWEST-local" . > /dev/null
+          # The config goes in through a file; the token is never printed.
+          token=$(openssl rand -hex 32)
+          echo "::add-mask::$token"
+          printf '[{"path":"gateway.mode","value":"local"},{"path":"gateway.bind","value":"lan"},{"path":"gateway.auth.mode","value":"token"},{"path":"gateway.auth.token","value":"%s"}]' "$token" > "$RUNNER_TEMP/batch.json"
+          unset token
+          docker run --rm -e HOME=/srv/app -v "$STATE_DIR:/srv/app" -v "$RUNNER_TEMP/batch.json:/tmp/batch.json:ro" "nucleo-gateway:$OLDER-local" node dist/index.js config set --batch-file /tmp/batch.json > /dev/null
+          rm -f "$RUNNER_TEMP/batch.json"
+          docker compose -p adopt up -d --quiet-pull
+          deadline=$(( $(date +%s) + 600 ))
+          until [ "$(docker inspect -f '{{.State.Health.Status}}' nucleo-gateway)" = healthy ]; do
+            [ "$(date +%s)" -lt "$deadline" ] || { echo "the Compose gateway never got healthy" >&2; exit 1; }
+            sleep 5
+          done
+          inside() { docker exec nucleo-gateway sh -c "$1"; }
+          reaches() {
+            docker exec socket-proxy wget -qO /dev/null http://127.0.0.1:18789/ || { echo "the proxy cannot reach the gateway" >&2; exit 1; }
+            docker run --rm --network adopt_internal busybox:1.37 wget -qO /dev/null http://gateway:18789/ || { echo "the network alias does not reach the gateway" >&2; exit 1; }
+          }
+          at() { "$NUCLEOCTL" status --json | jq -e --arg v "$1" '.health == "healthy" and .version == $v' > /dev/null || { echo "expected a healthy $1" >&2; exit 1; }; }
+          reaches
+          local_image="nucleo-gateway:$NEWEST-local"
+          if "$NUCLEOCTL" update --image "$local_image"; then echo "updated a gateway it did not make without --adopt" >&2; exit 1; fi
+          if "$NUCLEOCTL" update --image "$local_image" --adopt; then echo "promised a copy of a state folder it cannot take" >&2; exit 1; fi
+          "$NUCLEOCTL" update --image "$local_image" --adopt --no-state-backup
+          "$NUCLEOCTL" update --image "$local_image" --adopt --no-state-backup --health-deadline 600 --apply
+          at "$NEWEST"
+          [ "$(inside 'printf %s "$NUCLEO_VERSION"')" = "$NEWEST" ] || { echo "the old image's environment carried over" >&2; exit 1; }
+          [ "$(inside 'printf %s "$EXAMPLE_SECRET"')" = carried-over ] || { echo "the injected environment was lost" >&2; exit 1; }
+          [ "$(inside 'printf %s "$EXAMPLE_TOOL"')" = installed ] || { echo "the local build's environment is missing" >&2; exit 1; }
+          [ "$(inside hostname)" = gateway ] || { echo "the hostname was lost" >&2; exit 1; }
+          [ "$(docker inspect -f '{{index .Config.Labels "nucleoctl.managed"}}|{{index .Config.Labels "com.docker.compose.project"}}|{{.HostConfig.MemoryReservation}}|{{.Config.StopTimeout}}' nucleo-gateway)" = "true||268435456|90" ] \
+            || { echo "labels, limits or stop grace did not carry over" >&2; exit 1; }
+          reaches
+          "$NUCLEOCTL" rollback
+          "$NUCLEOCTL" rollback --health-deadline 600 --apply
+          at "$OLDER"
+          [ "$(docker inspect -f '{{index .Config.Labels "com.docker.compose.project"}}' nucleo-gateway)" = adopt ] || { echo "the original container is not back" >&2; exit 1; }
+          reaches
+          if "$NUCLEOCTL" update --image busybox:1.37 --adopt --no-state-backup --health-deadline 120 --apply; then echo "a broken update succeeded" >&2; exit 1; fi
+          at "$OLDER"
+          reaches
+          test -z "$(docker ps -aq --filter name=-previous)" || { echo "a kept container was left behind" >&2; exit 1; }
       - name: gateway log on failure
         if: failure()
         run: docker logs nucleo-gateway 2>&1 | tail -50

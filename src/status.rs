@@ -172,7 +172,7 @@ mod tests {
     use std::collections::BTreeMap;
 
     use super::*;
-    use crate::runtime::{Container, GatewaySpec, OneOff, RunOutput, VolumeMount};
+    use crate::runtime::{Container, GatewaySpec, LocalImage, OneOff, Recreate, RunOutput, VolumeMount};
 
     /// A runtime holding fixed answers, so every case here runs without Docker.
     #[derive(Default)]
@@ -227,6 +227,15 @@ mod tests {
             unreachable!()
         }
         async fn read_file(&self, _: &str, _: &str) -> anyhow::Result<Vec<u8>> {
+            unreachable!()
+        }
+        async fn local_image(&self, _: &str) -> anyhow::Result<Option<LocalImage>> {
+            unreachable!()
+        }
+        async fn recreate(&self, _: &str, _: &str, _: &Recreate) -> anyhow::Result<()> {
+            unreachable!()
+        }
+        async fn sharing_network_of(&self, _: &str) -> anyhow::Result<Vec<String>> {
             unreachable!()
         }
     }

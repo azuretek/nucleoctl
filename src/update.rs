@@ -3,14 +3,18 @@
 //! One generation is kept for rollback: the old container, stopped and renamed `<name>-previous`, and a copy of
 //! the state volume taken while the gateway was stopped, `<volume>-previous`. Every step leaves the install in a
 //! state `rollback` can read, so an update that was interrupted partway can still be undone.
+//!
+//! The new container is made from every setting of the old one, with only the image changed, so an install
+//! nucleoctl did not make (`--adopt`) keeps its environment, mounts, networks and limits. Containers that run in
+//! the gateway's network namespace are recreated after it, since they lose their network whenever it restarts.
 
 use std::collections::BTreeMap;
 use std::time::Duration;
 
 use anyhow::{Context, anyhow, bail};
 
-use crate::install::{LABEL_MANAGED, LABEL_VERSION, cli, wait_healthy};
-use crate::runtime::{ContainerDetail, GatewaySpec, OneOff, Runtime, VolumeMount};
+use crate::install::{LABEL_MANAGED, cli, labels, wait_healthy};
+use crate::runtime::{ContainerDetail, OneOff, Recreate, Runtime, VolumeMount};
 use crate::status;
 
 pub const PREVIOUS_SUFFIX: &str = "-previous";
@@ -21,6 +25,9 @@ const FROM: &str = "/nucleoctl/from";
 const TO: &str = "/nucleoctl/to";
 /// The release label every Núcleo image carries.
 const IMAGE_VERSION: &str = "org.opencontainers.image.version";
+/// The labels Docker Compose puts on its containers. An adopted gateway's new container drops them, so Compose no
+/// longer treats it as its own.
+const COMPOSE_LABELS: &str = "com.docker.compose.";
 
 pub struct UpdateOptions {
     pub container: Option<String>,
@@ -28,15 +35,23 @@ pub struct UpdateOptions {
     pub health_deadline: Duration,
     pub auto_rollback: bool,
     pub allow_downgrade: bool,
+    /// Take over a gateway nucleoctl did not make.
+    pub adopt: bool,
+    /// Copy the state volume before the update; off when the state is backed up another way.
+    pub state_backup: bool,
 }
 
 /// An install checked and ready to update.
 pub struct Prepared {
     detail: ContainerDetail,
-    state: VolumeMount,
+    /// The state volume to copy, or `None` when no copy is taken.
+    state: Option<VolumeMount>,
     current: Option<String>,
     target: Option<String>,
     keeps_old_generation: bool,
+    /// A locally built image, used as it is rather than pulled.
+    local: bool,
+    sharing: Vec<String>,
 }
 
 #[derive(Debug)]
@@ -68,53 +83,49 @@ fn order(version: &str) -> Option<(u64, u64, u64, u64)> {
     parts.next().is_none().then_some(version)
 }
 
-fn state_of(detail: &ContainerDetail) -> anyhow::Result<VolumeMount> {
-    detail
-        .volumes
-        .iter()
-        .find(|v| v.destination.ends_with("/.openclaw"))
-        .cloned()
-        .ok_or_else(|| anyhow!("{} has no state volume mounted at a .openclaw directory", detail.name))
+/// The Docker volume holding the gateway's state, when it is one.
+fn state_of(detail: &ContainerDetail) -> Option<VolumeMount> {
+    detail.volumes.iter().find(|v| v.destination.ends_with("/.openclaw")).cloned()
 }
 
-async fn managed<R: Runtime>(runtime: &R, container: Option<&str>) -> anyhow::Result<ContainerDetail> {
+fn is_managed(detail: &ContainerDetail) -> bool {
+    detail.labels.get(LABEL_MANAGED).map(String::as_str) == Some("true")
+}
+
+async fn managed<R: Runtime>(runtime: &R, container: Option<&str>, adopt: bool) -> anyhow::Result<ContainerDetail> {
     let name = match container {
         Some(name) => name.to_string(),
         None => status::find_the_gateway(runtime).await?,
     };
     let detail = runtime.container(&name).await?.ok_or_else(|| anyhow!("there is no container named {name}"))?;
-    if detail.labels.get(LABEL_MANAGED).map(String::as_str) != Some("true") {
-        bail!("{name} was not made by nucleoctl install, so nucleoctl will not change it");
+    if !is_managed(&detail) && !adopt {
+        bail!(
+            "{name} was not made by nucleoctl; pass --adopt for nucleoctl to take it over, after which whatever made \
+             it should no longer recreate it"
+        );
     }
     Ok(detail)
 }
 
-/// The settings of the running gateway, with only the image changed.
-fn spec_from(detail: &ContainerDetail, state: &VolumeMount, image: &str) -> anyhow::Result<GatewaySpec> {
-    let port = detail.port.clone().ok_or_else(|| anyhow!("{} publishes no port", detail.name))?;
-    let mut labels: BTreeMap<String, String> = detail
-        .labels
-        .iter()
-        .filter(|(k, _)| k.starts_with("nucleoctl."))
-        .map(|(k, v)| (k.clone(), v.clone()))
-        .collect();
-    labels.insert(LABEL_VERSION.into(), env!("CARGO_PKG_VERSION").into());
-    Ok(GatewaySpec {
-        name: detail.name.clone(),
-        image: image.into(),
-        command: detail.command.clone(),
-        volume: state.clone(),
-        listen: port.listen,
-        host_port: port.host_port,
-        container_port: port.container_port,
-        labels,
-    })
+/// The containers in the network namespace of either generation of `name`, by the names they run under, counting
+/// one an interrupted run left under its kept name.
+async fn sharing<R: Runtime>(runtime: &R, name: &str) -> anyhow::Result<Vec<String>> {
+    let mut names = Vec::new();
+    for gateway in [name.to_string(), previous(name)] {
+        for container in runtime.sharing_network_of(&gateway).await? {
+            let container = container.strip_suffix(PREVIOUS_SUFFIX).unwrap_or(&container).to_string();
+            if !names.contains(&container) {
+                names.push(container);
+            }
+        }
+    }
+    Ok(names)
 }
 
 /// Checks an update can start: a healthy install nucleoctl made, and a target that is neither the same release nor
 /// an older one unless asked.
 pub async fn prepare<R: Runtime>(runtime: &R, options: &UpdateOptions) -> anyhow::Result<Prepared> {
-    let detail = managed(runtime, options.container.as_deref()).await?;
+    let detail = managed(runtime, options.container.as_deref(), options.adopt).await?;
     let healthy = detail.state == "running" && matches!(detail.health.as_deref(), None | Some("healthy"));
     if !healthy {
         let health = detail.health.as_deref().map(|h| format!(", {h}")).unwrap_or_default();
@@ -125,9 +136,20 @@ pub async fn prepare<R: Runtime>(runtime: &R, options: &UpdateOptions) -> anyhow
             detail.state
         );
     }
-    let state = state_of(&detail)?;
+    let state = match (state_of(&detail), options.state_backup) {
+        (Some(volume), true) => Some(volume),
+        (None, true) => bail!(
+            "{} keeps its state outside a Docker volume, so nucleoctl cannot copy it before the update; back it up \
+             another way, such as a filesystem snapshot, and pass --no-state-backup",
+            detail.name
+        ),
+        (_, false) => None,
+    };
     let current = detail.image_labels.get(IMAGE_VERSION).cloned();
-    let target = version_of_image(&options.image);
+    let image = runtime.local_image(&options.image).await?;
+    let local = image.as_ref().is_some_and(|i| !i.from_registry);
+    // An image already here says its own version; otherwise its tag does until it is pulled.
+    let target = image.and_then(|i| i.labels.get(IMAGE_VERSION).cloned()).or_else(|| version_of_image(&options.image));
     if detail.image == options.image || (current.is_some() && current == target) {
         bail!("{} already runs {}", detail.name, options.image);
     }
@@ -143,36 +165,62 @@ pub async fn prepare<R: Runtime>(runtime: &R, options: &UpdateOptions) -> anyhow
         );
     }
     let keeps_old_generation = runtime.container(&previous(&detail.name)).await?.is_some()
-        || runtime.volume_exists(&previous(&state.name)).await?;
-    Ok(Prepared { detail, state, current, target, keeps_old_generation })
+        || match &state {
+            Some(state) => runtime.volume_exists(&previous(&state.name)).await?,
+            None => false,
+        };
+    let sharing = sharing(runtime, &detail.name).await?;
+    Ok(Prepared { detail, state, current, target, keeps_old_generation, local, sharing })
 }
 
 pub fn plan_update(prepared: &Prepared, options: &UpdateOptions) -> Vec<String> {
     let name = &prepared.detail.name;
-    let volume = &prepared.state.name;
-    let mut steps = vec![format!(
-        "Pull {} (from {} to {})",
-        options.image,
+    let versions = format!(
+        "from {} to {}",
         prepared.current.as_deref().unwrap_or("an unknown version"),
         prepared.target.as_deref().unwrap_or("an unknown version")
-    )];
+    );
+    let mut steps = vec![if prepared.local {
+        format!("Use the local image {} ({versions})", options.image)
+    } else {
+        format!("Pull {} ({versions})", options.image)
+    }];
     if prepared.keeps_old_generation {
+        let mut kept = vec![previous(name)];
+        kept.extend(prepared.state.as_ref().map(|s| previous(&s.name)));
+        steps.push(format!("Delete what the last update kept for rollback: {}", kept.join(" and ")));
+    }
+    steps.push(format!("Stop {name}; the gateway is down from here until the new one is healthy"));
+    steps.push(match &prepared.state {
+        Some(state) => {
+            format!("Copy the state volume {} into {} while it is stopped", state.name, previous(&state.name))
+        }
+        None => "Take no copy of the state (--no-state-backup): a rollback runs the old version on the state as the \
+                 new one leaves it, so restore your own backup if the new version changed it"
+            .into(),
+    });
+    steps.push(format!("Keep the old container as {}, stopped, for rollback", previous(name)));
+    let mut create = format!(
+        "Create {name} from {} with every setting of the old container: environment, mounts, networks, ports, \
+         limits and restart policy",
+        options.image
+    );
+    if !is_managed(&prepared.detail) {
+        create.push_str("; it is labelled as nucleoctl's, without the Docker Compose labels of the old one");
+    }
+    steps.push(create);
+    steps.push(format!(
+        "Start it, wait up to {} minutes for its health check, then check its version and that it answers",
+        options.health_deadline.as_secs().div_ceil(60)
+    ));
+    if !prepared.sharing.is_empty() {
         steps.push(format!(
-            "Delete what the last update kept for rollback: {} and {}",
-            previous(name),
-            previous(volume)
+            "Recreate {}, which {} in {name}'s network, so {} the new container",
+            prepared.sharing.join(", "),
+            if prepared.sharing.len() == 1 { "runs" } else { "run" },
+            if prepared.sharing.len() == 1 { "it joins" } else { "they join" }
         ));
     }
-    steps.extend([
-        format!("Stop {name}; the gateway is down from here until the new one is healthy"),
-        format!("Copy the state volume {volume} into {} while it is stopped", previous(volume)),
-        format!("Keep the old container as {}, stopped, for rollback", previous(name)),
-        format!("Create {name} from {} with the same port, volume and settings", options.image),
-        format!(
-            "Start it, wait up to {} minutes for its health check, then check its version and that it answers",
-            options.health_deadline.as_secs().div_ceil(60)
-        ),
-    ]);
     steps.push(if options.auto_rollback {
         "If it fails, roll back by itself: the old container and the state as it was before the update".into()
     } else {
@@ -188,15 +236,19 @@ pub async fn apply_update<R: Runtime>(
 ) -> anyhow::Result<Updated> {
     let prepared = prepare(runtime, options).await?;
     let name = prepared.detail.name.clone();
-    say(&format!("Pulling {}", options.image));
-    runtime.pull(&options.image, &mut |line| say(&format!("  {line}"))).await?;
+    if !prepared.local {
+        say(&format!("Pulling {}", options.image));
+        runtime.pull(&options.image, &mut |line| say(&format!("  {line}"))).await?;
+    }
     if prepared.keeps_old_generation {
         say("Deleting what the last update kept for rollback");
         if runtime.container(&previous(&name)).await?.is_some() {
             runtime.remove_container(&previous(&name)).await?;
         }
-        if runtime.volume_exists(&previous(&prepared.state.name)).await? {
-            runtime.remove_volume(&previous(&prepared.state.name)).await?;
+        if let Some(state) = &prepared.state
+            && runtime.volume_exists(&previous(&state.name)).await?
+        {
+            runtime.remove_volume(&previous(&state.name)).await?;
         }
     }
     // From here the gateway is down, so a failure goes back to the old container.
@@ -205,7 +257,7 @@ pub async fn apply_update<R: Runtime>(
         Err(err) if options.auto_rollback => {
             say(&format!("The update failed: {err:#}"));
             say("Rolling back");
-            restore(runtime, &name, &prepared.state, options.health_deadline, say)
+            restore(runtime, &name, prepared.state.as_ref(), options.health_deadline, say)
                 .await
                 .with_context(|| format!("the update failed ({err:#}), and so did the rollback"))?;
             bail!("the update failed and was rolled back: {err:#}")
@@ -224,28 +276,36 @@ async fn swap<R: Runtime>(
     say: &mut dyn FnMut(&str),
 ) -> anyhow::Result<()> {
     let name = &prepared.detail.name;
-    let state = &prepared.state;
-    let backup = VolumeMount { name: previous(&state.name), destination: TO.into() };
     say(&format!("Stopping {name}"));
     runtime.stop(name).await?;
-    say(&format!("Copying {} into {}", state.name, backup.name));
-    runtime.create_volume(&backup.name, &BTreeMap::from([("nucleoctl.backup-of".into(), state.name.clone())])).await?;
-    let copied = runtime
-        .run_once(&OneOff {
-            image: prepared.detail.image.clone(),
-            command: shell(&format!("cp -a {FROM}/. {TO}/ && touch {TO}/{BACKUP_MARKER}")),
-            volumes: vec![VolumeMount { name: state.name.clone(), destination: FROM.into() }, backup],
-            user: Some("0:0".into()),
-            files: vec![],
-        })
-        .await?;
-    if copied.code != 0 {
-        bail!("copying the state failed (exit {}): {}", copied.code, copied.stderr.trim());
+    if let Some(state) = &prepared.state {
+        let backup = VolumeMount { name: previous(&state.name), destination: TO.into() };
+        say(&format!("Copying {} into {}", state.name, backup.name));
+        let backup_labels = BTreeMap::from([("nucleoctl.backup-of".into(), state.name.clone())]);
+        runtime.create_volume(&backup.name, &backup_labels).await?;
+        let copied = runtime
+            .run_once(&OneOff {
+                image: prepared.detail.image.clone(),
+                command: shell(&format!("cp -a {FROM}/. {TO}/ && touch {TO}/{BACKUP_MARKER}")),
+                volumes: vec![VolumeMount { name: state.name.clone(), destination: FROM.into() }, backup],
+                user: Some("0:0".into()),
+                files: vec![],
+            })
+            .await?;
+        if copied.code != 0 {
+            bail!("copying the state failed (exit {}): {}", copied.code, copied.stderr.trim());
+        }
     }
     say(&format!("Keeping the old container as {}", previous(name)));
     runtime.rename(name, &previous(name)).await?;
     say(&format!("Creating and starting {name} from {}", options.image));
-    runtime.create_gateway(&spec_from(&prepared.detail, state, &options.image)?).await?;
+    let change = Recreate {
+        image: Some(options.image.clone()),
+        labels: labels(),
+        drop_label_prefixes: vec![COMPOSE_LABELS.into()],
+        network_of: None,
+    };
+    runtime.recreate(&previous(name), name, &change).await?;
     runtime.start(name).await?;
     say("Waiting for the health check");
     wait_healthy(runtime, name, options.health_deadline).await?;
@@ -254,7 +314,37 @@ async fn swap<R: Runtime>(
     if prepared.target.is_some() && version != prepared.target.as_ref() {
         bail!("{name} is healthy but reports version {}", version.map(String::as_str).unwrap_or("none"));
     }
-    answers(runtime, name).await
+    answers(runtime, name).await?;
+    rejoin(runtime, &prepared.sharing, name, say).await
+}
+
+/// Recreates each container that ran in a gateway's network namespace so it joins the one running now.
+async fn rejoin<R: Runtime>(
+    runtime: &R,
+    sharing: &[String],
+    gateway: &str,
+    say: &mut dyn FnMut(&str),
+) -> anyhow::Result<()> {
+    for container in sharing {
+        say(&format!("Recreating {container} to join {gateway}'s network"));
+        let kept = previous(container);
+        match (runtime.container(container).await?.is_some(), runtime.container(&kept).await?.is_some()) {
+            // Left from an interrupted run: the new one was made, so the old copy only needs removing.
+            (true, true) => runtime.remove_container(&kept).await?,
+            (true, false) => runtime.rename(container, &kept).await?,
+            (false, true) => {}
+            (false, false) => bail!("{container} disappeared"),
+        }
+        if runtime.container(container).await?.is_none() {
+            let change = Recreate { network_of: Some(gateway.into()), ..Default::default() };
+            runtime.recreate(&kept, container, &change).await?;
+        }
+        runtime.start(container).await?;
+        if runtime.container(&kept).await?.is_some() {
+            runtime.remove_container(&kept).await?;
+        }
+    }
+    Ok(())
 }
 
 /// The gateway takes a request, signed in with its own configured token.
@@ -289,7 +379,8 @@ async fn rollback_target<R: Runtime>(runtime: &R, container: Option<&str>) -> an
 pub struct RollbackPlan {
     name: String,
     previous: ContainerDetail,
-    state: VolumeMount,
+    state: Option<VolumeMount>,
+    sharing: Vec<String>,
 }
 
 pub async fn prepare_rollback<R: Runtime>(runtime: &R, container: Option<&str>) -> anyhow::Result<RollbackPlan> {
@@ -297,24 +388,36 @@ pub async fn prepare_rollback<R: Runtime>(runtime: &R, container: Option<&str>) 
     let Some(previous) = runtime.container(&previous(&name)).await? else {
         bail!("there is no earlier version of {name} kept to roll back to");
     };
-    if previous.labels.get(LABEL_MANAGED).map(String::as_str) != Some("true") {
-        bail!("{} was not made by nucleoctl, so nucleoctl will not change it", previous.name);
+    // An adopted gateway's kept container is the one nucleoctl took over; the one it made carries its label.
+    let current = runtime.container(&name).await?;
+    if !is_managed(&previous) && !current.as_ref().is_some_and(is_managed) {
+        bail!("neither {name} nor {} was made by nucleoctl, so nucleoctl will not change them", previous.name);
     }
-    let state = state_of(&previous)?;
-    Ok(RollbackPlan { name, previous, state })
+    let state = state_of(&previous);
+    let sharing = sharing(runtime, &name).await?;
+    Ok(RollbackPlan { name, previous, state, sharing })
 }
 
 pub fn plan_rollback(plan: &RollbackPlan) -> Vec<String> {
     let version = plan.previous.image_labels.get(IMAGE_VERSION).map(String::as_str).unwrap_or("an unknown version");
-    vec![
+    let mut steps = vec![
         format!("Remove {}, the container the last update made", plan.name),
-        format!(
-            "Put the state back as it was before that update, from {}; changes made since are lost",
-            previous(&plan.state.name)
-        ),
+        match &plan.state {
+            Some(state) => format!(
+                "Put the state back as it was before that update, from {}, when the update kept a copy; changes \
+                 made since are lost",
+                previous(&state.name)
+            ),
+            None => "Leave the state as it is: it is not in a Docker volume, so the update kept no copy of it".into(),
+        },
         format!("Rename {} back to {} ({version}) and start it", plan.previous.name, plan.name),
         "Wait for its health check, then check that it answers".into(),
-    ]
+    ];
+    if !plan.sharing.is_empty() {
+        let (verb, joins) = if plan.sharing.len() == 1 { ("runs", "it joins") } else { ("run", "they join") };
+        steps.push(format!("Recreate {}, which {verb} in its network, so {joins} it", plan.sharing.join(", ")));
+    }
+    steps
 }
 
 pub async fn apply_rollback<R: Runtime>(
@@ -323,7 +426,7 @@ pub async fn apply_rollback<R: Runtime>(
     deadline: Duration,
     say: &mut dyn FnMut(&str),
 ) -> anyhow::Result<()> {
-    restore(runtime, &plan.name, &plan.state, deadline, say).await
+    restore(runtime, &plan.name, plan.state.as_ref(), deadline, say).await
 }
 
 /// Returns `name` to its kept container and state. Safe at any point of an update: what the update had not done
@@ -331,11 +434,12 @@ pub async fn apply_rollback<R: Runtime>(
 async fn restore<R: Runtime>(
     runtime: &R,
     name: &str,
-    state: &VolumeMount,
+    state: Option<&VolumeMount>,
     deadline: Duration,
     say: &mut dyn FnMut(&str),
 ) -> anyhow::Result<()> {
     let kept = previous(name);
+    let sharing = sharing(runtime, name).await?;
     let Some(old) = runtime.container(&kept).await? else {
         // The update stopped before it renamed the old container, so the old container still holds the name and
         // the state was only read, never written.
@@ -344,12 +448,22 @@ async fn restore<R: Runtime>(
             runtime.start(name).await?;
         }
         wait_healthy(runtime, name, deadline).await?;
-        return answers(runtime, name).await;
+        answers(runtime, name).await?;
+        return rejoin(runtime, &sharing, name, say).await;
     };
+    for container in &sharing {
+        if runtime.container(container).await?.is_some_and(|c| c.state == "running") {
+            runtime.stop(container).await?;
+        }
+    }
     if runtime.container(name).await?.is_some() {
         say(&format!("Removing {name}"));
         runtime.remove_container(name).await?;
     }
+    let Some(state) = state else {
+        say("The state is not in a Docker volume and no copy was kept, so it stays as it is");
+        return start_kept(runtime, name, &sharing, deadline, say).await;
+    };
     let backup = VolumeMount { name: previous(&state.name), destination: FROM.into() };
     let complete = runtime.volume_exists(&backup.name).await?
         && runtime
@@ -383,15 +497,28 @@ async fn restore<R: Runtime>(
         // The copy never finished, and the new gateway only starts after it does, so the state was never written.
         say("The state was never changed, so it stays as it is");
     }
+    start_kept(runtime, name, &sharing, deadline, say).await?;
+    if runtime.volume_exists(&backup.name).await? {
+        runtime.remove_volume(&backup.name).await?;
+    }
+    Ok(())
+}
+
+/// Puts the kept container back under `name`, starts it, and brings the containers in its network back with it.
+async fn start_kept<R: Runtime>(
+    runtime: &R,
+    name: &str,
+    sharing: &[String],
+    deadline: Duration,
+    say: &mut dyn FnMut(&str),
+) -> anyhow::Result<()> {
+    let kept = previous(name);
     say(&format!("Renaming {kept} back to {name} and starting it"));
     runtime.rename(&kept, name).await?;
     runtime.start(name).await?;
     wait_healthy(runtime, name, deadline).await?;
     answers(runtime, name).await?;
-    if runtime.volume_exists(&backup.name).await? {
-        runtime.remove_volume(&backup.name).await?;
-    }
-    Ok(())
+    rejoin(runtime, sharing, name, say).await
 }
 
 #[cfg(test)]
@@ -399,18 +526,28 @@ mod tests {
     use std::cell::RefCell;
 
     use super::*;
-    use crate::runtime::{Container, PortMapping, RunOutput};
+    use crate::install::LABEL_VERSION;
+    use crate::runtime::{Container, GatewaySpec, LocalImage, PortMapping, RunOutput};
 
     const OLD: &str = "ghcr.io/example/nucleo-gateway:0.0.1-dev.7";
     const NEW: &str = "ghcr.io/example/nucleo-gateway:0.0.1-dev.8";
     const BROKEN: &str = "ghcr.io/example/nucleo-gateway:0.0.1-dev.9";
     const HOME: &str = "/srv/app/.openclaw";
+    /// A locally built image layered on NEW, as a household that adds its own tools would build.
+    const LOCAL: &str = "nucleo-gateway:0.0.1-dev.8-local";
+    const PROXY: &str = "example/socket-proxy:1";
 
-    #[derive(Clone)]
+    #[derive(Clone, Default)]
     struct C {
         image: String,
         running: bool,
         labels: BTreeMap<String, String>,
+        /// The container whose network this one runs in.
+        network_of: Option<String>,
+        /// Settings that must survive a recreate, standing in for env, mounts and limits.
+        settings: Vec<String>,
+        /// Whether the state is a Docker volume nucleoctl can copy, or a folder on the host.
+        state_in_volume: bool,
     }
 
     /// A small Docker engine: containers and volumes that the operations really change.
@@ -431,11 +568,37 @@ mod tests {
     impl Engine {
         fn installed() -> Self {
             let engine = Engine::default();
-            engine
-                .containers
-                .borrow_mut()
-                .insert("nucleo-gateway".into(), C { image: OLD.into(), running: true, labels: managed_labels() });
+            engine.containers.borrow_mut().insert(
+                "nucleo-gateway".into(),
+                C { image: OLD.into(), running: true, labels: managed_labels(), state_in_volume: true, ..C::default() },
+            );
             engine.volumes.borrow_mut().insert("nucleo-state".into(), vec!["db@0.0.1-dev.7".into()]);
+            engine
+        }
+        /// A gateway another tool made: compose labels, its state in a host folder, and a proxy in its network.
+        fn adoptable() -> Self {
+            let engine = Engine::default();
+            let compose = BTreeMap::from([("com.docker.compose.project".into(), "home".into())]);
+            engine.containers.borrow_mut().insert(
+                "nucleo-gateway".into(),
+                C {
+                    image: OLD.into(),
+                    running: true,
+                    labels: compose.clone(),
+                    settings: vec!["env SECRET".into(), "network internal".into(), "mount /srv/app".into()],
+                    ..C::default()
+                },
+            );
+            engine.containers.borrow_mut().insert(
+                "socket-proxy".into(),
+                C {
+                    image: PROXY.into(),
+                    running: true,
+                    labels: compose,
+                    network_of: Some("nucleo-gateway".into()),
+                    ..C::default()
+                },
+            );
             engine
         }
         fn log(&self, call: String) -> anyhow::Result<()> {
@@ -454,6 +617,7 @@ mod tests {
                 .containers
                 .borrow()
                 .iter()
+                .filter(|(_, c)| crate::runtime::is_gateway_image(&c.image))
                 .map(|(n, c)| Container { name: n.clone(), image: c.image.clone() })
                 .collect())
         }
@@ -463,8 +627,12 @@ mod tests {
                 image: c.image.clone(),
                 state: if c.running { "running" } else { "exited" }.into(),
                 health: c.running.then(|| if c.image == BROKEN { "unhealthy" } else { "healthy" }.into()),
-                image_labels: BTreeMap::from([(IMAGE_VERSION.into(), version_of_image(&c.image).unwrap())]),
-                volumes: vec![VolumeMount { name: "nucleo-state".into(), destination: HOME.into() }],
+                image_labels: BTreeMap::from([(IMAGE_VERSION.into(), version_of(&c.image))]),
+                volumes: if c.state_in_volume {
+                    vec![VolumeMount { name: "nucleo-state".into(), destination: HOME.into() }]
+                } else {
+                    vec![]
+                },
                 labels: c.labels.clone(),
                 command: vec!["node".into(), "dist/index.js".into(), "gateway".into()],
                 port: Some(PortMapping { listen: "127.0.0.1".into(), host_port: 18789, container_port: 18789 }),
@@ -515,23 +683,21 @@ mod tests {
             }
             Ok(RunOutput::default())
         }
-        async fn create_gateway(&self, spec: &GatewaySpec) -> anyhow::Result<()> {
-            assert_eq!((spec.listen.as_str(), spec.host_port), ("127.0.0.1", 18789), "settings carry over");
-            assert_eq!(spec.labels.get(LABEL_MANAGED).map(String::as_str), Some("true"));
-            self.containers.borrow_mut().insert(
-                spec.name.clone(),
-                C { image: spec.image.clone(), running: false, labels: spec.labels.clone() },
-            );
-            self.log(format!("create {} from {}", spec.name, spec.image))
+        async fn create_gateway(&self, _: &GatewaySpec) -> anyhow::Result<()> {
+            unreachable!("an update recreates from the old container's settings")
         }
         async fn start(&self, name: &str) -> anyhow::Result<()> {
             let mut containers = self.containers.borrow_mut();
+            if let Some(gateway) = containers[name].network_of.clone() {
+                // Joining a network namespace needs the container that owns it, running.
+                let owner = containers.get(&gateway).filter(|g| g.running).map(|_| ());
+                owner.ok_or_else(|| anyhow!("{name} cannot join {gateway}, which is not running"))?;
+            }
             let c = containers.get_mut(name).unwrap();
             c.running = true;
-            if c.image != BROKEN {
+            if c.image != BROKEN && c.image != PROXY && c.state_in_volume {
                 // Whatever version runs migrates the state to its own format, as a real upgrade does.
-                let version = version_of_image(&c.image).unwrap();
-                self.volumes.borrow_mut().insert("nucleo-state".into(), vec![format!("db@{version}")]);
+                self.volumes.borrow_mut().insert("nucleo-state".into(), vec![format!("db@{}", version_of(&c.image))]);
             }
             drop(containers);
             self.log(format!("start {name}"))
@@ -556,6 +722,45 @@ mod tests {
         async fn read_file(&self, _: &str, _: &str) -> anyhow::Result<Vec<u8>> {
             unreachable!()
         }
+        async fn local_image(&self, image: &str) -> anyhow::Result<Option<LocalImage>> {
+            Ok((image == LOCAL).then(|| LocalImage {
+                labels: BTreeMap::from([(IMAGE_VERSION.into(), version_of(NEW))]),
+                from_registry: false,
+            }))
+        }
+        async fn recreate(&self, from: &str, name: &str, change: &Recreate) -> anyhow::Result<()> {
+            let old = self.containers.borrow()[from].clone();
+            let mut labels: BTreeMap<String, String> = old
+                .labels
+                .into_iter()
+                .filter(|(k, _)| !change.drop_label_prefixes.iter().any(|p| k.starts_with(p)))
+                .collect();
+            labels.extend(change.labels.clone());
+            let image = change.image.clone().unwrap_or(old.image);
+            let new = C {
+                image: image.clone(),
+                running: false,
+                labels,
+                network_of: change.network_of.clone().or(old.network_of),
+                ..old
+            };
+            self.containers.borrow_mut().insert(name.into(), new);
+            self.log(format!("create {name} from {image}"))
+        }
+        async fn sharing_network_of(&self, name: &str) -> anyhow::Result<Vec<String>> {
+            Ok(self
+                .containers
+                .borrow()
+                .iter()
+                .filter(|(_, c)| c.network_of.as_deref() == Some(name))
+                .map(|(n, _)| n.clone())
+                .collect())
+        }
+    }
+
+    /// The version an image runs: the locally built one carries the version of the release it is built on.
+    fn version_of(image: &str) -> String {
+        version_of_image(if image == LOCAL { NEW } else { image }).unwrap()
     }
 
     fn options(image: &str) -> UpdateOptions {
@@ -565,6 +770,8 @@ mod tests {
             health_deadline: Duration::from_secs(5),
             auto_rollback: true,
             allow_downgrade: false,
+            adopt: false,
+            state_backup: true,
         }
     }
 
@@ -668,7 +875,7 @@ mod tests {
                         restore(
                             &engine,
                             "nucleo-gateway",
-                            &VolumeMount { name: "nucleo-state".into(), destination: HOME.into() },
+                            Some(&VolumeMount { name: "nucleo-state".into(), destination: HOME.into() }),
                             Duration::from_secs(5),
                             &mut |_| {},
                         )
@@ -691,7 +898,7 @@ mod tests {
         assert!(err(options(older)).contains("--allow-downgrade"));
         assert!(block_on(prepare(&engine, &UpdateOptions { allow_downgrade: true, ..options(older) })).is_ok());
         engine.containers.borrow_mut().get_mut("nucleo-gateway").unwrap().labels.clear();
-        assert!(err(options(NEW)).contains("was not made by nucleoctl install"));
+        assert!(err(options(NEW)).contains("pass --adopt"));
     }
 
     #[test]
@@ -704,6 +911,80 @@ mod tests {
         block_on(apply_update(&engine, &options(next), &mut |_| {})).unwrap();
         assert_eq!(engine.containers.borrow()["nucleo-gateway-previous"].image, NEW);
         assert_eq!(engine.volumes.borrow()["nucleo-state-previous"], ["db@0.0.1-dev.8", BACKUP_MARKER]);
+    }
+
+    fn adopting(image: &str) -> UpdateOptions {
+        UpdateOptions { adopt: true, state_backup: false, ..options(image) }
+    }
+
+    #[test]
+    fn adopts_a_gateway_it_did_not_make_keeping_every_setting_and_its_network_sharers() {
+        let engine = Engine::adoptable();
+        let prepared = block_on(prepare(&engine, &adopting(LOCAL))).unwrap();
+        let plan = plan_update(&prepared, &adopting(LOCAL)).join("\n");
+        assert!(plan.contains("Use the local image") && plan.contains("Take no copy of the state"), "{plan}");
+        assert!(plan.contains("without the Docker Compose labels") && plan.contains("Recreate socket-proxy"), "{plan}");
+        let updated = block_on(apply_update(&engine, &adopting(LOCAL), &mut |_| {})).unwrap();
+        assert_eq!(updated.to.as_deref(), Some("0.0.1-dev.8"), "the version comes from the local image's labels");
+        assert_eq!(
+            *engine.calls.borrow(),
+            [
+                "stop nucleo-gateway".to_string(),
+                "rename nucleo-gateway nucleo-gateway-previous".into(),
+                format!("create nucleo-gateway from {LOCAL}"),
+                "start nucleo-gateway".into(),
+                "rename socket-proxy socket-proxy-previous".into(),
+                format!("create socket-proxy from {PROXY}"),
+                "start socket-proxy".into(),
+                "remove socket-proxy-previous".into(),
+            ],
+            "a local image is not pulled, and no state volume is copied"
+        );
+        let containers = engine.containers.borrow();
+        let gateway = &containers["nucleo-gateway"];
+        assert!(gateway.running && gateway.settings.contains(&"env SECRET".to_string()), "settings carry over");
+        assert_eq!(gateway.labels.get(LABEL_MANAGED).map(String::as_str), Some("true"));
+        assert!(!gateway.labels.keys().any(|k| k.starts_with(COMPOSE_LABELS)), "{:?}", gateway.labels);
+        let kept = &containers["nucleo-gateway-previous"];
+        assert!(!kept.running && kept.labels.contains_key("com.docker.compose.project"), "kept as it was");
+        let proxy = &containers["socket-proxy"];
+        assert!(proxy.running && proxy.network_of.as_deref() == Some("nucleo-gateway"));
+        assert!(!containers.contains_key("socket-proxy-previous"));
+    }
+
+    #[test]
+    fn will_not_adopt_unasked_or_promise_a_state_copy_it_cannot_take() {
+        let engine = Engine::adoptable();
+        let err = |o: UpdateOptions| block_on(prepare(&engine, &o)).err().unwrap().to_string();
+        assert!(err(options(NEW)).contains("pass --adopt"));
+        let err = err(UpdateOptions { adopt: true, ..options(NEW) });
+        assert!(err.contains("outside a Docker volume") && err.contains("--no-state-backup"), "{err}");
+    }
+
+    #[test]
+    fn rolling_back_an_adoption_returns_the_original_container_and_its_network_sharers() {
+        let engine = Engine::adoptable();
+        block_on(apply_update(&engine, &adopting(LOCAL), &mut |_| {})).unwrap();
+        let plan = block_on(prepare_rollback(&engine, None)).unwrap();
+        let steps = plan_rollback(&plan).join("\n");
+        assert!(steps.contains("Leave the state as it is") && steps.contains("Recreate socket-proxy"), "{steps}");
+        block_on(apply_rollback(&engine, &plan, Duration::from_secs(5), &mut |_| {})).unwrap();
+        let containers = engine.containers.borrow();
+        assert_eq!(containers.len(), 2, "{:?}", containers.keys().collect::<Vec<_>>());
+        let gateway = &containers["nucleo-gateway"];
+        assert!(gateway.running && gateway.image == OLD && gateway.labels.contains_key("com.docker.compose.project"));
+        assert!(containers["socket-proxy"].running);
+    }
+
+    #[test]
+    fn an_adoption_that_never_gets_healthy_puts_the_original_back_with_its_network_sharers() {
+        let engine = Engine::adoptable();
+        let err = block_on(apply_update(&engine, &adopting(BROKEN), &mut |_| {})).unwrap_err().to_string();
+        assert!(err.starts_with("the update failed and was rolled back"), "{err}");
+        let containers = engine.containers.borrow();
+        assert_eq!(containers.len(), 2, "{:?}", containers.keys().collect::<Vec<_>>());
+        assert!(containers["nucleo-gateway"].running && containers["nucleo-gateway"].image == OLD);
+        assert!(containers["socket-proxy"].running);
     }
 
     #[test]
