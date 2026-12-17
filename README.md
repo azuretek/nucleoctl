@@ -52,6 +52,8 @@ Nothing has changed. Run it again with --apply to update.
 
 `update` moves to the newest release, the one `--version` names, or any image `--image` names; an image built on this machine is used as it is rather than pulled. It refuses the release already running, and an older one unless you pass `--allow-downgrade`. The new container gets every setting of the old one with only the image changed, while settings the old image supplied (its environment, command and health check) come from the new image.
 
+Before it changes anything, `update` reads the gateway's lock files and refuses if one was written before the running gateway started. No process renews such a lock, and a new gateway can refuse to start on it when it cannot prove the process that wrote it is gone. `docker exec nucleo-gateway node dist/index.js gateway recover-lock` inspects the lock and says how to clear it.
+
 It keeps one generation for rollback: the old container, stopped, and a copy of the state taken while the gateway was stopped. The copy needs as much free disk as the state itself. The next update replaces them.
 
 If the new version's health check fails, the container stops, or `--health-deadline` (900 seconds by default; a first start can be slow while the gateway checks its database) passes, `update` rolls back by itself and exits `1`. Pass `--no-rollback` to leave a failed update in place for inspection.

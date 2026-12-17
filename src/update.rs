@@ -136,6 +136,23 @@ pub async fn prepare<R: Runtime>(runtime: &R, options: &UpdateOptions) -> anyhow
             detail.state
         );
     }
+    let stale = stale_locks(runtime, &detail).await?;
+    if !stale.is_empty() {
+        let list: Vec<String> = stale
+            .iter()
+            .map(|l| {
+                let pid = l.pid.map_or_else(|| "unknown".to_string(), |p| p.to_string());
+                format!("{} (pid {pid}, created {})", l.path, l.created_at.as_deref().unwrap_or("at an unknown time"))
+            })
+            .collect();
+        bail!(
+            "{name} has lock files the running gateway did not write, so nothing renews them and the new gateway may \
+             refuse to start on them: {}; inspect them with `docker exec {name} node dist/index.js gateway \
+             recover-lock`, clear them as it says, and run the update again",
+            list.join("; "),
+            name = detail.name
+        );
+    }
     let state = match (state_of(&detail), options.state_backup) {
         (Some(volume), true) => Some(volume),
         (None, true) => bail!(
@@ -356,6 +373,54 @@ async fn answers<R: Runtime>(runtime: &R, name: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// A gateway lock file: its path inside the container, and what the gateway recorded in it.
+#[derive(Debug, PartialEq, serde::Deserialize)]
+struct Lock {
+    path: String,
+    pid: Option<i64>,
+    #[serde(rename = "createdAt")]
+    created_at: Option<String>,
+}
+
+/// Prints the gateway's lock files as JSON, run by the gateway's own Node inside its container. The lock folder is
+/// found the way the gateway finds it: `tmp/openclaw-<uid>` in the state folder, which is `OPENCLAW_STATE_DIR` or
+/// `~/.openclaw`.
+const LOCKS_SCRIPT: &str = r#"const fs=require("fs"),path=require("path"),os=require("os");
+const s=(process.env.OPENCLAW_STATE_DIR||"").trim();
+const state=s?path.resolve(s.replace(/^~(?=$|[\\/])/,os.homedir())):path.join(os.homedir(),".openclaw");
+const dir=path.join(state,"tmp","openclaw-"+process.getuid());
+let names=[];try{names=fs.readdirSync(dir).filter(n=>n.endsWith(".lock")).sort()}catch{}
+const out=[];
+for(const n of names){try{const j=JSON.parse(fs.readFileSync(path.join(dir,n),"utf8"));
+out.push({path:path.join(dir,n),pid:typeof j.pid==="number"?j.pid:null,createdAt:typeof j.createdAt==="string"?j.createdAt:null})}catch{}}
+process.stdout.write(JSON.stringify(out));"#;
+
+/// The lock files the running gateway did not write: created before its container started, so no process renews
+/// them. A gateway can refuse to start on such a lock when it cannot prove the process that wrote it is gone.
+async fn stale_locks<R: Runtime>(runtime: &R, detail: &ContainerDetail) -> anyhow::Result<Vec<Lock>> {
+    let Some(started) = detail.started_at.as_deref().and_then(instant) else {
+        return Ok(vec![]);
+    };
+    let run = runtime.exec(&detail.name, &["node".into(), "-e".into(), LOCKS_SCRIPT.into()], &[]).await?;
+    if run.code != 0 {
+        bail!("could not list {}'s lock files (exit {}): {}", detail.name, run.code, run.stderr.trim());
+    }
+    let locks: Vec<Lock> =
+        serde_json::from_str(run.stdout.trim()).with_context(|| format!("reading {}'s lock files", detail.name))?;
+    Ok(locks.into_iter().filter(|l| l.created_at.as_deref().and_then(instant).is_some_and(|at| at < started)).collect())
+}
+
+/// An RFC 3339 time in UTC as its whole seconds and nanoseconds, so Docker's nanosecond times and JavaScript's
+/// millisecond times compare correctly.
+fn instant(time: &str) -> Option<(String, u32)> {
+    let time = time.strip_suffix('Z')?;
+    let (whole, fraction) = time.split_once('.').unwrap_or((time, ""));
+    if whole.len() != 19 || fraction.len() > 9 || !fraction.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    Some((whole.to_string(), format!("{fraction:0<9}").parse().ok()?))
+}
+
 fn shell(script: &str) -> Vec<String> {
     vec!["sh".into(), "-c".into(), script.into()]
 }
@@ -536,6 +601,8 @@ mod tests {
     /// A locally built image layered on NEW, as a household that adds its own tools would build.
     const LOCAL: &str = "nucleo-gateway:0.0.1-dev.8-local";
     const PROXY: &str = "example/socket-proxy:1";
+    /// When every running container in the test engine started, as Docker reports it.
+    const STARTED: &str = "2026-12-16T19:02:46.695492263Z";
 
     #[derive(Clone, Default)]
     struct C {
@@ -559,6 +626,8 @@ mod tests {
         fail_copy: bool,
         /// Stops the engine after this call, the way Ctrl-C would.
         interrupt_after: std::cell::Cell<Option<&'static str>>,
+        /// What the gateway's lock listing prints; no lock files when empty.
+        locks: RefCell<String>,
     }
 
     fn managed_labels() -> BTreeMap<String, String> {
@@ -626,6 +695,7 @@ mod tests {
                 name: name.into(),
                 image: c.image.clone(),
                 state: if c.running { "running" } else { "exited" }.into(),
+                started_at: c.running.then(|| STARTED.into()),
                 health: c.running.then(|| if c.image == BROKEN { "unhealthy" } else { "healthy" }.into()),
                 image_labels: BTreeMap::from([(IMAGE_VERSION.into(), version_of(&c.image))]),
                 volumes: if c.state_in_volume {
@@ -717,6 +787,13 @@ mod tests {
         }
         async fn exec(&self, _: &str, command: &[String], _: &[String]) -> anyhow::Result<RunOutput> {
             assert!(!command.contains(&"--token".to_string()), "the gateway signs in with its own config");
+            if command[..2] == ["node", "-e"] {
+                let locks = self.locks.borrow();
+                return Ok(RunOutput {
+                    stdout: if locks.is_empty() { "[]".into() } else { locks.clone() },
+                    ..Default::default()
+                });
+            }
             Ok(RunOutput::default())
         }
         async fn read_file(&self, _: &str, _: &str) -> anyhow::Result<Vec<u8>> {
@@ -781,6 +858,36 @@ mod tests {
 
     fn state(engine: &Engine) -> Vec<String> {
         engine.volumes.borrow()["nucleo-state"].clone()
+    }
+
+    #[test]
+    fn compares_docker_and_javascript_times() {
+        let started = instant(STARTED).unwrap();
+        assert!(instant("2026-12-16T19:02:46.695Z").unwrap() < started);
+        assert!(instant("2026-12-16T19:02:46.696Z").unwrap() > started);
+        assert!(instant("2026-10-17T08:00:00Z").unwrap() < started);
+        assert_eq!(instant("2026-12-16T19:02:46+00:00"), None);
+        assert_eq!(instant("yesterday"), None);
+    }
+
+    #[test]
+    fn will_not_update_over_a_lock_the_running_gateway_did_not_write() {
+        let engine = Engine::installed();
+        *engine.locks.borrow_mut() = r#"[
+            {"path":"/srv/app/.openclaw/tmp/openclaw-1000/gateway.state.lock","pid":7,"createdAt":"2026-12-16T19:02:53.430Z"},
+            {"path":"/srv/app/.openclaw/tmp/openclaw-1000/gateway.b625da6a.lock","pid":7,"createdAt":"2026-10-17T08:00:00.000Z"}
+        ]"#
+        .into();
+        let refused = block_on(apply_update(&engine, &options(NEW), &mut |_| {})).unwrap_err().to_string();
+        assert!(refused.contains("gateway.b625da6a.lock (pid 7, created 2026-10-17T08:00:00.000Z)"), "{refused}");
+        assert!(!refused.contains("gateway.state.lock"), "the running gateway's own lock is not stale: {refused}");
+        assert!(refused.contains("recover-lock"), "{refused}");
+        assert!(engine.calls.borrow().is_empty(), "nothing changes before the refusal: {:?}", engine.calls.borrow());
+        assert_eq!(engine.running("nucleo-gateway").as_deref(), Some(OLD));
+
+        *engine.locks.borrow_mut() = r#"[{"path":"/srv/app/.openclaw/tmp/openclaw-1000/gateway.state.lock","pid":7,"createdAt":"2026-12-16T19:02:53.430Z"}]"#.into();
+        block_on(apply_update(&engine, &options(NEW), &mut |_| {})).unwrap();
+        assert_eq!(engine.running("nucleo-gateway").as_deref(), Some(NEW));
     }
 
     #[test]
