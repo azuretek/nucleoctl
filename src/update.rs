@@ -39,6 +39,34 @@ pub struct UpdateOptions {
     pub adopt: bool,
     /// Copy the state volume before the update; off when the state is backed up another way.
     pub state_backup: bool,
+    /// Environment variables to set in the new container. Only their names are ever shown.
+    pub env: BTreeMap<String, String>,
+}
+
+/// Reads an environment file's `NAME=value` lines. Blank lines and lines starting with `#` are skipped, and a value
+/// is taken as it is, quotes included. An error names the line, never its value.
+pub fn parse_env(text: &str) -> anyhow::Result<BTreeMap<String, String>> {
+    let mut env = BTreeMap::new();
+    for (number, line) in text.lines().enumerate().map(|(i, l)| (i + 1, l)) {
+        if line.trim().is_empty() || line.trim_start().starts_with('#') {
+            continue;
+        }
+        let Some((name, value)) = line.split_once('=') else {
+            bail!("line {number} of the environment file is not NAME=value");
+        };
+        let named = name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+            && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+        if !named {
+            bail!("line {number} of the environment file does not start with a variable name");
+        }
+        if env.insert(name.to_string(), value.to_string()).is_some() {
+            bail!("{name} is set twice in the environment file");
+        }
+    }
+    if env.is_empty() {
+        bail!("the environment file sets nothing");
+    }
+    Ok(env)
 }
 
 /// An install checked and ready to update.
@@ -167,8 +195,8 @@ pub async fn prepare<R: Runtime>(runtime: &R, options: &UpdateOptions) -> anyhow
     let local = image.as_ref().is_some_and(|i| !i.from_registry);
     // An image already here says its own version; otherwise its tag does until it is pulled.
     let target = image.and_then(|i| i.labels.get(IMAGE_VERSION).cloned()).or_else(|| version_of_image(&options.image));
-    if detail.image == options.image || (current.is_some() && current == target) {
-        bail!("{} already runs {}", detail.name, options.image);
+    if (detail.image == options.image || (current.is_some() && current == target)) && options.env.is_empty() {
+        bail!("{} already runs {}; pass --env-file to recreate it with a new environment", detail.name, options.image);
     }
     if let (Some(from), Some(to)) = (current.as_deref().and_then(order), target.as_deref().and_then(order))
         && to < from
@@ -192,11 +220,14 @@ pub async fn prepare<R: Runtime>(runtime: &R, options: &UpdateOptions) -> anyhow
 
 pub fn plan_update(prepared: &Prepared, options: &UpdateOptions) -> Vec<String> {
     let name = &prepared.detail.name;
-    let versions = format!(
-        "from {} to {}",
-        prepared.current.as_deref().unwrap_or("an unknown version"),
-        prepared.target.as_deref().unwrap_or("an unknown version")
-    );
+    let versions = match (&prepared.current, &prepared.target) {
+        (Some(current), Some(target)) if current == target => format!("staying at {current}"),
+        (current, target) => format!(
+            "from {} to {}",
+            current.as_deref().unwrap_or("an unknown version"),
+            target.as_deref().unwrap_or("an unknown version")
+        ),
+    };
     let mut steps = vec![if prepared.local {
         format!("Use the local image {} ({versions})", options.image)
     } else {
@@ -222,6 +253,10 @@ pub fn plan_update(prepared: &Prepared, options: &UpdateOptions) -> Vec<String> 
          limits and restart policy",
         options.image
     );
+    if !options.env.is_empty() {
+        let names: Vec<&str> = options.env.keys().map(String::as_str).collect();
+        create.push_str(&format!(", setting {} from the environment file", names.join(", ")));
+    }
     if !is_managed(&prepared.detail) {
         create.push_str("; it is labelled as nucleoctl's, without the Docker Compose labels of the old one");
     }
@@ -321,6 +356,7 @@ async fn swap<R: Runtime>(
         labels: labels(),
         drop_label_prefixes: vec![COMPOSE_LABELS.into()],
         network_of: None,
+        env: options.env.clone(),
     };
     runtime.recreate(&previous(name), name, &change).await?;
     runtime.start(name).await?;
@@ -814,11 +850,14 @@ mod tests {
                 .collect();
             labels.extend(change.labels.clone());
             let image = change.image.clone().unwrap_or(old.image);
+            let mut settings = old.settings.clone();
+            settings.extend(change.env.iter().map(|(name, value)| format!("env {name}={value}")));
             let new = C {
                 image: image.clone(),
                 running: false,
                 labels,
                 network_of: change.network_of.clone().or(old.network_of),
+                settings,
                 ..old
             };
             self.containers.borrow_mut().insert(name.into(), new);
@@ -849,6 +888,7 @@ mod tests {
             allow_downgrade: false,
             adopt: false,
             state_backup: true,
+            env: BTreeMap::new(),
         }
     }
 
@@ -858,6 +898,49 @@ mod tests {
 
     fn state(engine: &Engine) -> Vec<String> {
         engine.volumes.borrow()["nucleo-state"].clone()
+    }
+
+    #[test]
+    fn reads_an_environment_file_and_never_echoes_a_value() {
+        let env = parse_env("# keys\n\nAPI_KEY=abc=def\nEMPTY=\n_X1=\"quoted\"\n").unwrap();
+        assert_eq!(
+            env,
+            BTreeMap::from([
+                ("API_KEY".into(), "abc=def".into()),
+                ("EMPTY".into(), String::new()),
+                ("_X1".into(), "\"quoted\"".into()),
+            ])
+        );
+        for (text, why) in [
+            ("API_KEY\n", "line 1 of the environment file is not NAME=value"),
+            ("1KEY=hunter2\n", "line 1 of the environment file does not start with a variable name"),
+            ("A=hunter2\nA=hunter2\n", "A is set twice in the environment file"),
+            ("# nothing\n", "the environment file sets nothing"),
+        ] {
+            let err = parse_env(text).unwrap_err().to_string();
+            assert_eq!(err, why);
+            assert!(!err.contains("hunter2"));
+        }
+    }
+
+    #[test]
+    fn changes_the_environment_on_the_same_image_and_rolls_it_back() {
+        let engine = Engine::installed();
+        let env = BTreeMap::from([("API_KEY".to_string(), "rotated-value".to_string())]);
+        let rotate = UpdateOptions { env, ..options(OLD) };
+        let prepared = block_on(prepare(&engine, &rotate)).unwrap();
+        let plan = plan_update(&prepared, &rotate).join("\n");
+        assert!(plan.contains("staying at 0.0.1-dev.7"), "{plan}");
+        assert!(plan.contains("setting API_KEY from the environment file"), "{plan}");
+        assert!(!plan.contains("rotated-value"), "{plan}");
+        let updated = block_on(apply_update(&engine, &rotate, &mut |_| {})).unwrap();
+        assert_eq!(updated.from, updated.to);
+        assert_eq!(engine.running("nucleo-gateway").as_deref(), Some(OLD));
+        assert!(engine.containers.borrow()["nucleo-gateway"].settings.contains(&"env API_KEY=rotated-value".into()));
+
+        let plan = block_on(prepare_rollback(&engine, None)).unwrap();
+        block_on(apply_rollback(&engine, &plan, Duration::from_secs(5), &mut |_| {})).unwrap();
+        assert!(engine.containers.borrow()["nucleo-gateway"].settings.is_empty(), "the old environment is back");
     }
 
     #[test]

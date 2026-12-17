@@ -240,6 +240,19 @@ jobs:
           if "$NUCLEOCTL" update --image busybox:1.37 --adopt --no-state-backup --health-deadline 120 --apply; then echo "a broken update succeeded" >&2; exit 1; fi
           at "$OLDER"
           reaches
+          # A new environment on the same image, such as a rotated key, and back.
+          older_image="nucleo-gateway:$OLDER-local"
+          plan=$(printf 'EXAMPLE_SECRET=rotated\n' | "$NUCLEOCTL" update --image "$older_image" --adopt --no-state-backup --env-file -)
+          grep -q 'setting EXAMPLE_SECRET from the environment file' <<< "$plan" && ! grep -q rotated <<< "$plan" \
+            || { echo "the plan does not name the variable, or shows its value" >&2; exit 1; }
+          printf 'EXAMPLE_SECRET=rotated\n' | "$NUCLEOCTL" update --image "$older_image" --adopt --no-state-backup --env-file - --health-deadline 600 --apply
+          at "$OLDER"
+          [ "$(inside 'printf %s "$EXAMPLE_SECRET"')" = rotated ] || { echo "the new environment was not set" >&2; exit 1; }
+          reaches
+          "$NUCLEOCTL" rollback --health-deadline 600 --apply
+          at "$OLDER"
+          [ "$(inside 'printf %s "$EXAMPLE_SECRET"')" = carried-over ] || { echo "rollback did not return the old environment" >&2; exit 1; }
+          reaches
           test -z "$(docker ps -aq --filter name=-previous)" || { echo "a kept container was left behind" >&2; exit 1; }
       - name: gateway log on failure
         if: failure()

@@ -22,7 +22,7 @@ use futures_util::{StreamExt, TryStreamExt};
 
 use crate::runtime::{
     Container, ContainerDetail, GatewaySpec, LocalImage, OneOff, PortMapping, Recreate, RunOutput, Runtime,
-    VolumeMount, is_gateway_image,
+    VolumeMount, is_gateway_image, with_env,
 };
 
 /// Seconds as the Docker API counts health check durations, in nanoseconds.
@@ -390,10 +390,9 @@ impl Runtime for DockerRuntime {
         }
         // What the old image supplied is the new image's to supply.
         let own = |value: Option<Vec<String>>, image: &Option<Vec<String>>| value.filter(|v| Some(v) != image.as_ref());
-        let env = config.env.map(|env| {
-            let inherited = old_image.env.clone().unwrap_or_default();
-            env.into_iter().filter(|e| !inherited.contains(e)).collect()
-        });
+        let inherited = old_image.env.clone().unwrap_or_default();
+        let env: Vec<String> = config.env.unwrap_or_default().into_iter().filter(|e| !inherited.contains(e)).collect();
+        let env = Some(with_env(env, &change.env));
         let image_labels = old_image.labels.clone().unwrap_or_default();
         let mut labels: BTreeMap<String, String> = config
             .labels

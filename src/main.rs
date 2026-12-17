@@ -15,6 +15,7 @@ use std::ffi::OsStr;
 use std::path::Path;
 use std::process::ExitCode;
 
+use anyhow::Context;
 use clap::{Parser, Subcommand};
 
 /// The name kubectl looks for on PATH to run `kubectl nucleo <command>`.
@@ -95,6 +96,11 @@ enum Command {
         /// is a folder on the host rather than a Docker volume).
         #[arg(long)]
         no_state_backup: bool,
+        /// Set environment variables in the new container from a file of NAME=value lines, or from standard input
+        /// with `-`. The plan names the variables and never shows a value. With the running image, this recreates
+        /// the gateway with a new environment, such as a rotated key, and rollback returns to the old one.
+        #[arg(long, value_name = "FILE")]
+        env_file: Option<std::path::PathBuf>,
         /// Make the update, rather than only printing the plan.
         #[arg(long)]
         apply: bool,
@@ -187,8 +193,21 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             allow_downgrade,
             adopt,
             no_state_backup,
+            env_file,
             apply,
         } => {
+            let env = match env_file {
+                None => Default::default(),
+                Some(path) => {
+                    let text = if path.as_os_str() == "-" {
+                        std::io::read_to_string(std::io::stdin())
+                            .context("reading the environment from standard input")?
+                    } else {
+                        std::fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?
+                    };
+                    update::parse_env(&text)?
+                }
+            };
             let image = match (image, version) {
                 (Some(image), _) => image,
                 (None, Some(version)) => release::image_for_version(release::DEFAULT_IMAGE_REPO, &version),
@@ -202,6 +221,7 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                 allow_downgrade,
                 adopt,
                 state_backup: !no_state_backup,
+                env,
             };
             let docker = docker::DockerRuntime::connect().await?;
             if !apply {
@@ -211,11 +231,18 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             }
             let updated = update::apply_update(&docker, &options, &mut |line| println!("{line}")).await?;
             println!();
-            println!(
-                "Updated from {} to {}. nucleoctl rollback returns to the old version and state.",
-                updated.from.as_deref().unwrap_or("an unknown version"),
-                updated.to.as_deref().unwrap_or("an unknown version")
-            );
+            if updated.from.is_some() && updated.from == updated.to {
+                println!(
+                    "Recreated with the new environment, still at {}. nucleoctl rollback returns to the old container.",
+                    updated.to.as_deref().unwrap_or_default()
+                );
+            } else {
+                println!(
+                    "Updated from {} to {}. nucleoctl rollback returns to the old version and state.",
+                    updated.from.as_deref().unwrap_or("an unknown version"),
+                    updated.to.as_deref().unwrap_or("an unknown version")
+                );
+            }
             Ok(ExitCode::SUCCESS)
         }
         Command::Rollback { container, health_deadline, apply } => {

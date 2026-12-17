@@ -50,7 +50,7 @@ nucleoctl update will:
 Nothing has changed. Run it again with --apply to update.
 ```
 
-`update` moves to the newest release, the one `--version` names, or any image `--image` names; an image built on this machine is used as it is rather than pulled. It refuses the release already running, and an older one unless you pass `--allow-downgrade`. The new container gets every setting of the old one with only the image changed, while settings the old image supplied (its environment, command and health check) come from the new image.
+`update` moves to the newest release, the one `--version` names, or any image `--image` names; an image built on this machine is used as it is rather than pulled. It refuses the release already running unless `--env-file` gives it a new environment, and an older one unless you pass `--allow-downgrade`. The new container gets every setting of the old one with only the image changed, while settings the old image supplied (its environment, command and health check) come from the new image.
 
 Before it changes anything, `update` reads the gateway's lock files and refuses if one was written before the running gateway started. No process renews such a lock, and a new gateway can refuse to start on it when it cannot prove the process that wrote it is gone. `docker exec nucleo-gateway node dist/index.js gateway recover-lock` inspects the lock and says how to clear it.
 
@@ -70,6 +70,14 @@ When the gateway's state is a folder on the host rather than a Docker volume, `n
 
 ```
 $ nucleoctl update --image nucleo-gateway:0.0.1-dev.140-local --adopt --no-state-backup --apply
+```
+
+### Change the environment
+
+`--env-file FILE` sets environment variables in the new container from `NAME=value` lines, or from standard input with `-`, replacing the old container's value for each name and keeping the rest. The plan names the variables and never shows a value. With the image already running, this recreates the gateway with a new environment, such as a rotated API key, and `rollback` returns to the old container and its environment.
+
+```
+$ printf 'API_KEY=%s\n' "$NEW_KEY" | nucleoctl update --image nucleo-gateway:0.0.1-dev.140-local --env-file - --apply
 ```
 
 ### Status
