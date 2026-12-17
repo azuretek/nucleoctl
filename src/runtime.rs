@@ -101,6 +101,17 @@ pub struct Recreate {
     pub drop_label_prefixes: Vec<String>,
     /// Join this container's network namespace, in place of the old container's networking.
     pub network_of: Option<String>,
+    /// Environment variables set on the new container, each replacing the old container's value for that name.
+    pub env: BTreeMap<String, String>,
+}
+
+/// A container's `NAME=value` environment with `set` applied: a name in `set` takes its value from there, and every
+/// other entry stays as it was.
+pub fn with_env(env: Vec<String>, set: &BTreeMap<String, String>) -> Vec<String> {
+    let mut env: Vec<String> =
+        env.into_iter().filter(|e| !set.contains_key(e.split_once('=').map_or(e.as_str(), |(name, _)| name))).collect();
+    env.extend(set.iter().map(|(name, value)| format!("{name}={value}")));
+    env
 }
 
 /// An image already on this machine.
@@ -160,6 +171,13 @@ pub fn is_gateway_image(image: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn sets_an_environment_variable_over_the_old_value_and_keeps_the_rest() {
+        let set = std::collections::BTreeMap::from([("API_KEY".to_string(), "new=value".to_string())]);
+        let env = super::with_env(vec!["API_KEY=old".into(), "OTHER=kept".into(), "FLAG".into()], &set);
+        assert_eq!(env, ["OTHER=kept", "FLAG", "API_KEY=new=value"]);
+    }
+
     use super::is_gateway_image;
 
     #[test]
