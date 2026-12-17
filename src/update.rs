@@ -24,7 +24,7 @@ const BACKUP_MARKER: &str = ".nucleoctl-backup-complete";
 const FROM: &str = "/nucleoctl/from";
 const TO: &str = "/nucleoctl/to";
 /// The release label every Núcleo image carries.
-const IMAGE_VERSION: &str = "org.opencontainers.image.version";
+pub const IMAGE_VERSION: &str = "org.opencontainers.image.version";
 /// The labels Docker Compose puts on its containers. An adopted gateway's new container drops them, so Compose no
 /// longer treats it as its own.
 const COMPOSE_LABELS: &str = "com.docker.compose.";
@@ -637,6 +637,8 @@ mod tests {
     /// A locally built image layered on NEW, as a household that adds its own tools would build.
     const LOCAL: &str = "nucleo-gateway:0.0.1-dev.8-local";
     const PROXY: &str = "example/socket-proxy:1";
+    /// The id of the image a build in the test engine makes.
+    const BUILT: &str = "sha256:b1d";
     /// When every running container in the test engine started, as Docker reports it.
     const STARTED: &str = "2026-12-16T19:02:46.695492263Z";
 
@@ -664,6 +666,9 @@ mod tests {
         interrupt_after: std::cell::Cell<Option<&'static str>>,
         /// What the gateway's lock listing prints; no lock files when empty.
         locks: RefCell<String>,
+        /// The labels of the image a build makes, which it inherits from its FROM.
+        built_labels: BTreeMap<String, String>,
+        fail_build: bool,
     }
 
     fn managed_labels() -> BTreeMap<String, String> {
@@ -751,6 +756,23 @@ mod tests {
         async fn pull(&self, image: &str, _: &mut dyn FnMut(&str)) -> anyhow::Result<()> {
             self.log(format!("pull {image}"))
         }
+        async fn build(
+            &self,
+            context: Vec<u8>,
+            args: &BTreeMap<String, String>,
+            progress: &mut dyn FnMut(&str),
+        ) -> anyhow::Result<String> {
+            assert!(!context.is_empty());
+            self.log(format!("build {args:?}"))?;
+            if self.fail_build {
+                bail!("The command '/bin/sh -c false' returned a non-zero code: 1");
+            }
+            progress("Step 1/2 : FROM example");
+            Ok(BUILT.into())
+        }
+        async fn tag(&self, image: &str, reference: &str) -> anyhow::Result<()> {
+            self.log(format!("tag {image} {reference}"))
+        }
         async fn volume_exists(&self, name: &str) -> anyhow::Result<bool> {
             Ok(self.volumes.borrow().contains_key(name))
         }
@@ -836,6 +858,9 @@ mod tests {
             unreachable!()
         }
         async fn local_image(&self, image: &str) -> anyhow::Result<Option<LocalImage>> {
+            if image == BUILT {
+                return Ok(Some(LocalImage { labels: self.built_labels.clone(), from_registry: false }));
+            }
             Ok((image == LOCAL).then(|| LocalImage {
                 labels: BTreeMap::from([(IMAGE_VERSION.into(), version_of(NEW))]),
                 from_registry: false,
@@ -898,6 +923,54 @@ mod tests {
 
     fn state(engine: &Engine) -> Vec<String> {
         engine.volumes.borrow()["nucleo-state"].clone()
+    }
+
+    /// A folder holding a Dockerfile, removed when dropped.
+    struct BuildDir(std::path::PathBuf);
+    impl BuildDir {
+        fn new(name: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!("nucleoctl-update-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("Dockerfile"), "FROM example\n").unwrap();
+            BuildDir(dir)
+        }
+    }
+    impl Drop for BuildDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn builds_an_image_tagged_by_the_release_it_is_built_on_and_updates_to_it() {
+        let dir = BuildDir::new("builds");
+        let engine =
+            Engine { built_labels: BTreeMap::from([(IMAGE_VERSION.into(), version_of(NEW))]), ..Engine::installed() };
+        let args = BTreeMap::from([("BASE".to_string(), NEW.to_string())]);
+        let mut steps = vec![];
+        let tag = block_on(crate::build::build(&engine, &dir.0, &args, &mut |l| steps.push(l.to_string()))).unwrap();
+        assert_eq!(tag, LOCAL);
+        assert_eq!(steps, ["Step 1/2 : FROM example"]);
+        assert_eq!(*engine.calls.borrow(), [format!("build {args:?}"), format!("tag {BUILT} {LOCAL}")]);
+        assert_eq!(engine.running("nucleo-gateway").as_deref(), Some(OLD), "building changes no container");
+        block_on(apply_update(&engine, &options(&tag), &mut |_| {})).unwrap();
+        assert_eq!(engine.running("nucleo-gateway").as_deref(), Some(LOCAL));
+    }
+
+    #[test]
+    fn a_failed_build_or_one_not_on_a_release_tags_nothing_and_changes_nothing() {
+        let dir = BuildDir::new("fails");
+        let failing = Engine { fail_build: true, ..Engine::installed() };
+        let err = block_on(crate::build::build(&failing, &dir.0, &BTreeMap::new(), &mut |_| {})).unwrap_err();
+        assert!(format!("{err:#}").contains("returned a non-zero code"), "{err:#}");
+        assert_eq!(failing.calls.borrow().len(), 1, "{:?}", failing.calls.borrow());
+
+        let unlabelled = Engine::installed();
+        let err = block_on(crate::build::build(&unlabelled, &dir.0, &BTreeMap::new(), &mut |_| {})).unwrap_err();
+        assert!(err.to_string().contains("not built on a Núcleo release"), "{err}");
+        assert!(!unlabelled.calls.borrow().iter().any(|c| c.starts_with("tag ")), "{:?}", unlabelled.calls.borrow());
+        assert_eq!(unlabelled.running("nucleo-gateway").as_deref(), Some(OLD));
     }
 
     #[test]

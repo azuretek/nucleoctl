@@ -191,7 +191,6 @@ jobs:
           export STATE_DIR="$RUNNER_TEMP/state"
           mkdir -p "$STATE_DIR" && sudo chown 1000:1000 "$STATE_DIR"
           docker compose -p adopt build -q gateway
-          docker build -q --build-arg BASE="ghcr.io/azuretek/nucleo-gateway:$NEWEST" -t "nucleo-gateway:$NEWEST-local" . > /dev/null
           # The config goes in through a file; the token is never printed.
           token=$(openssl rand -hex 32)
           echo "::add-mask::$token"
@@ -212,7 +211,13 @@ jobs:
           }
           at() { "$NUCLEOCTL" status --json | jq -e --arg v "$1" '.health == "healthy" and .version == $v' > /dev/null || { echo "expected a healthy $1" >&2; exit 1; }; }
           reaches
+          # update --build builds this folder's Dockerfile on the newest release and tags it by that release, changing no container.
+          base="ghcr.io/azuretek/nucleo-gateway:$NEWEST"
           local_image="nucleo-gateway:$NEWEST-local"
+          out=$("$NUCLEOCTL" update --build . --build-arg BASE="$base" --adopt --no-state-backup)
+          grep -q "^Built $local_image$" <<< "$out" || { echo "$out" >&2; exit 1; }
+          [ "$(docker image inspect -f '{{index .Config.Labels "org.opencontainers.image.version"}}' "$local_image")" = "$NEWEST" ] || { echo "the build is not tagged by its release" >&2; exit 1; }
+          [ "$(docker inspect -f '{{index .Config.Labels "com.docker.compose.project"}}' nucleo-gateway)" = adopt ] || { echo "planning a build changed the gateway" >&2; exit 1; }
           # A lock left by a gateway that no longer runs: update refuses before it changes anything.
           lockdir="$STATE_DIR/.openclaw/tmp/openclaw-1000"
           sudo install -d -o 1000 -g 1000 -m 700 "$lockdir"
@@ -223,7 +228,7 @@ jobs:
           if "$NUCLEOCTL" update --image "$local_image"; then echo "updated a gateway it did not make without --adopt" >&2; exit 1; fi
           if "$NUCLEOCTL" update --image "$local_image" --adopt; then echo "promised a copy of a state folder it cannot take" >&2; exit 1; fi
           "$NUCLEOCTL" update --image "$local_image" --adopt --no-state-backup
-          "$NUCLEOCTL" update --image "$local_image" --adopt --no-state-backup --health-deadline 600 --apply
+          "$NUCLEOCTL" update --build . --build-arg BASE="$base" --adopt --no-state-backup --health-deadline 600 --apply
           at "$NEWEST"
           [ "$(inside 'printf %s "$NUCLEO_VERSION"')" = "$NEWEST" ] || { echo "the old image's environment carried over" >&2; exit 1; }
           [ "$(inside 'printf %s "$EXAMPLE_SECRET"')" = carried-over ] || { echo "the injected environment was lost" >&2; exit 1; }

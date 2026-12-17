@@ -312,6 +312,17 @@ mod tests {
             progress("Pull complete");
             Ok(())
         }
+        async fn build(
+            &self,
+            _: Vec<u8>,
+            _: &BTreeMap<String, String>,
+            _: &mut dyn FnMut(&str),
+        ) -> anyhow::Result<String> {
+            unreachable!()
+        }
+        async fn tag(&self, _: &str, _: &str) -> anyhow::Result<()> {
+            unreachable!()
+        }
         async fn volume_exists(&self, _: &str) -> anyhow::Result<bool> {
             Ok(self.volume_exists)
         }

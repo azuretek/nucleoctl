@@ -13,10 +13,10 @@ use bollard::models::{
     RestartPolicy, RestartPolicyNameEnum, VolumeCreateRequest,
 };
 use bollard::query_parameters::{
-    CreateContainerOptionsBuilder, CreateImageOptionsBuilder, DataUsageOptionsBuilder,
+    BuildImageOptionsBuilder, CreateContainerOptionsBuilder, CreateImageOptionsBuilder, DataUsageOptionsBuilder,
     DownloadFromContainerOptionsBuilder, ListContainersOptionsBuilder, LogsOptionsBuilder,
     RemoveContainerOptionsBuilder, RemoveVolumeOptions, RenameContainerOptionsBuilder, StartContainerOptions,
-    StopContainerOptionsBuilder, UploadToContainerOptionsBuilder, WaitContainerOptions,
+    StopContainerOptionsBuilder, TagImageOptionsBuilder, UploadToContainerOptionsBuilder, WaitContainerOptions,
 };
 use futures_util::{StreamExt, TryStreamExt};
 
@@ -147,6 +147,42 @@ impl Runtime for DockerRuntime {
             }
         }
         Ok(())
+    }
+
+    async fn build(
+        &self,
+        context: Vec<u8>,
+        args: &BTreeMap<String, String>,
+        progress: &mut dyn FnMut(&str),
+    ) -> anyhow::Result<String> {
+        let args: HashMap<String, String> = args.clone().into_iter().collect();
+        // The classic builder: its result is an image in this engine, which is what the update runs.
+        let options =
+            BuildImageOptionsBuilder::new().dockerfile("Dockerfile").rm(true).forcerm(true).buildargs(&args).build();
+        let mut stream = self.docker.build_image(options, None, Some(bollard::body_full(context.into())));
+        let mut id = None;
+        while let Some(info) = stream.next().await {
+            let info = info.context("building the image")?;
+            if let Some(err) = info.error_detail.and_then(|e| e.message) {
+                bail!("{err}");
+            }
+            if let Some(image) = info.aux {
+                id = image.id.or(id);
+            }
+            // The build's own output is long; a person needs the steps, which say what it is doing.
+            for line in info.stream.as_deref().unwrap_or_default().lines() {
+                if line.starts_with("Step ") {
+                    progress(line.trim());
+                }
+            }
+        }
+        id.context("the build finished without naming the image it made")
+    }
+
+    async fn tag(&self, image: &str, reference: &str) -> anyhow::Result<()> {
+        let (repo, tag) = reference.rsplit_once(':').filter(|(_, t)| !t.contains('/')).unwrap_or((reference, "latest"));
+        let options = TagImageOptionsBuilder::new().repo(repo).tag(tag).build();
+        self.docker.tag_image(image, Some(options)).await.with_context(|| format!("tagging {image} as {reference}"))
     }
 
     async fn volume_exists(&self, name: &str) -> anyhow::Result<bool> {

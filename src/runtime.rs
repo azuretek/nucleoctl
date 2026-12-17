@@ -132,6 +132,16 @@ pub trait Runtime {
     async fn volume_sizes(&self) -> anyhow::Result<BTreeMap<String, i64>>;
     /// Pulls an image, reporting progress lines as they arrive.
     async fn pull(&self, image: &str, progress: &mut dyn FnMut(&str)) -> anyhow::Result<()>;
+    /// Builds an image from a tar of a build context holding a Dockerfile, reporting each build step, and returns
+    /// the image's id.
+    async fn build(
+        &self,
+        context: Vec<u8>,
+        args: &BTreeMap<String, String>,
+        progress: &mut dyn FnMut(&str),
+    ) -> anyhow::Result<String>;
+    /// Gives an image another reference, such as `nucleo-gateway:0.0.1-dev.8-local`.
+    async fn tag(&self, image: &str, reference: &str) -> anyhow::Result<()>;
     async fn volume_exists(&self, name: &str) -> anyhow::Result<bool>;
     async fn create_volume(&self, name: &str, labels: &BTreeMap<String, String>) -> anyhow::Result<()>;
     async fn remove_volume(&self, name: &str) -> anyhow::Result<()>;
