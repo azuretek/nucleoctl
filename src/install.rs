@@ -274,7 +274,7 @@ mod tests {
     use std::cell::RefCell;
 
     use super::*;
-    use crate::runtime::{Container, ContainerDetail, RunOutput};
+    use crate::runtime::{Container, ContainerDetail, LocalImage, Recreate, RunOutput};
 
     /// Records every call and answers like a Docker engine that does what it is told.
     #[derive(Default)]
@@ -357,6 +357,15 @@ mod tests {
         async fn read_file(&self, _: &str, path: &str) -> anyhow::Result<Vec<u8>> {
             self.calls.borrow_mut().push(format!("read {path}"));
             Ok(self.config_file.clone())
+        }
+        async fn local_image(&self, _: &str) -> anyhow::Result<Option<LocalImage>> {
+            unreachable!()
+        }
+        async fn recreate(&self, _: &str, _: &str, _: &Recreate) -> anyhow::Result<()> {
+            unreachable!()
+        }
+        async fn sharing_network_of(&self, _: &str) -> anyhow::Result<Vec<String>> {
+            unreachable!()
         }
     }
 

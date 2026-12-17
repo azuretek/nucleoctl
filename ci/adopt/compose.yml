@@ -1,0 +1,32 @@
+# A gateway shaped like one a household runs with Docker Compose, for CI to adopt: built locally on a release
+# with a tool added, its home and state in a folder on the host, a private network reached by an alias, an injected
+# secret, limits, and a container that runs in the gateway's network namespace.
+services:
+  gateway:
+    build:
+      context: .
+      args:
+        BASE: ghcr.io/azuretek/nucleo-gateway:${OLDER:?}
+    image: nucleo-gateway:${OLDER:?}-local
+    container_name: nucleo-gateway
+    hostname: gateway
+    restart: unless-stopped
+    networks: [internal]
+    # The whole home is a folder on the host, so the state lives at $HOME/.openclaw inside it.
+    environment:
+      HOME: /srv/app
+      EXAMPLE_SECRET: carried-over
+    volumes:
+      - ${STATE_DIR:?}:/srv/app
+    command: ["node", "dist/index.js", "gateway", "--bind", "lan", "--port", "18789"]
+    stop_grace_period: 90s
+    mem_reservation: 256m
+  proxy:
+    image: busybox:1.37
+    container_name: socket-proxy
+    restart: unless-stopped
+    network_mode: "service:gateway"
+    depends_on: [gateway]
+    command: ["sh", "-c", "while true; do sleep 5; done"]
+networks:
+  internal: {}

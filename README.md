@@ -44,19 +44,31 @@ nucleoctl update will:
   2. Stop nucleo-gateway; the gateway is down from here until the new one is healthy
   3. Copy the state volume nucleo-state into nucleo-state-previous while it is stopped
   4. Keep the old container as nucleo-gateway-previous, stopped, for rollback
-  5. Create nucleo-gateway from ghcr.io/azuretek/nucleo-gateway:0.0.1-dev.138 with the same port, volume and settings
+  5. Create nucleo-gateway from ghcr.io/azuretek/nucleo-gateway:0.0.1-dev.138 with every setting of the old container: environment, mounts, networks, ports, limits and restart policy
   6. Start it, wait up to 15 minutes for its health check, then check its version and that it answers
   7. If it fails, roll back by itself: the old container and the state as it was before the update
 Nothing has changed. Run it again with --apply to update.
 ```
 
-`update` moves to the newest release, or the one `--version` names. It works only on an install `nucleoctl install` made, refuses the release already running, and refuses an older one unless you pass `--allow-downgrade`.
+`update` moves to the newest release, the one `--version` names, or any image `--image` names; an image built on this machine is used as it is rather than pulled. It refuses the release already running, and an older one unless you pass `--allow-downgrade`. The new container gets every setting of the old one with only the image changed, while settings the old image supplied (its environment, command and health check) come from the new image.
 
 It keeps one generation for rollback: the old container, stopped, and a copy of the state taken while the gateway was stopped. The copy needs as much free disk as the state itself. The next update replaces them.
 
 If the new version's health check fails, the container stops, or `--health-deadline` (900 seconds by default; a first start can be slow while the gateway checks its database) passes, `update` rolls back by itself and exits `1`. Pass `--no-rollback` to leave a failed update in place for inspection.
 
 `nucleoctl rollback --apply` returns to the old container and puts the state back as it was before the update, so anything changed since is lost. It also finishes an update that was interrupted partway, for example by Ctrl-C.
+
+Containers that run in the gateway's network namespace (Docker's `network_mode: container:` or Compose's `network_mode: service:`), such as a socket proxy, lose their network whenever the gateway restarts. `update` and `rollback` recreate them after the gateway is healthy, so they join the container running now.
+
+### Adopt a gateway nucleoctl did not make
+
+`update` changes only a gateway `nucleoctl install` made, unless you pass `--adopt`. With it, `update` takes over a gateway something else runs, such as Docker Compose: the new container keeps every setting of the old one, carries nucleoctl's label, and drops the Compose labels, so `nucleoctl` owns it from then on. Stop recreating it with the tool that made it, or the two will undo each other. `rollback` returns the original container exactly as it was.
+
+When the gateway's state is a folder on the host rather than a Docker volume, `nucleoctl` cannot copy it, so `update` refuses until you back it up another way, such as a filesystem snapshot, and pass `--no-state-backup`. A rollback then runs the old version on the state as the new one left it.
+
+```
+$ nucleoctl update --image nucleo-gateway:0.0.1-dev.140-local --adopt --no-state-backup --apply
+```
 
 ### Status
 
@@ -91,7 +103,7 @@ Every command that changes something prints its plan and changes nothing unless 
 
 `nucleoctl` does not run Núcleo itself. Núcleo runs as the `nucleo-gateway` container image, and `nucleoctl` manages that container through the Docker API. Commands are written against a runtime interface with Docker as the first backend, so a Kubernetes backend can follow. Installed as `kubectl-nucleo`, the same binary will work as a kubectl plugin (`kubectl nucleo <command>`) once that backend exists.
 
-`nucleoctl` relies on three things from a Núcleo release: the `nucleo-gateway` image name, the image's labels (`org.opencontainers.image.version`, `org.opencontainers.image.revision` and `nucleo.pin`), and the image's own Docker health check. `install` also relies on the image's `node dist/index.js` command line for writing config and checking sign-in. CI installs the second-newest published release on a clean runner, updates it to the newest, rolls it back, and checks each step with `status` and `token`, so a release that changes any of them fails here.
+`nucleoctl` relies on three things from a Núcleo release: the `nucleo-gateway` image name, the image's labels (`org.opencontainers.image.version`, `org.opencontainers.image.revision` and `nucleo.pin`), and the image's own Docker health check. `install` also relies on the image's `node dist/index.js` command line for writing config and checking sign-in. CI installs the second-newest published release on a clean runner, updates it to the newest, rolls it back, and checks each step with `status` and `token`, so a release that changes any of them fails here. It then adopts a gateway Docker Compose made (a local build, its state in a host folder, a private network, a container in its network namespace), updates it to a local build of the newest release, and rolls it back.
 
 ## Platforms
 

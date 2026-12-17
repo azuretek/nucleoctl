@@ -9,8 +9,8 @@ use bollard::Docker;
 use bollard::container::LogOutput;
 use bollard::exec::{StartExecOptions, StartExecResults};
 use bollard::models::{
-    ContainerCreateBody, ExecConfig, HealthConfig, HostConfig, PortBinding, RestartPolicy, RestartPolicyNameEnum,
-    VolumeCreateRequest,
+    ContainerCreateBody, EndpointSettings, ExecConfig, HealthConfig, HostConfig, NetworkingConfig, PortBinding,
+    RestartPolicy, RestartPolicyNameEnum, VolumeCreateRequest,
 };
 use bollard::query_parameters::{
     CreateContainerOptionsBuilder, CreateImageOptionsBuilder, DataUsageOptionsBuilder,
@@ -21,7 +21,8 @@ use bollard::query_parameters::{
 use futures_util::{StreamExt, TryStreamExt};
 
 use crate::runtime::{
-    Container, ContainerDetail, GatewaySpec, OneOff, PortMapping, RunOutput, Runtime, VolumeMount, is_gateway_image,
+    Container, ContainerDetail, GatewaySpec, LocalImage, OneOff, PortMapping, Recreate, RunOutput, Runtime,
+    VolumeMount, is_gateway_image,
 };
 
 /// Seconds as the Docker API counts health check durations, in nanoseconds.
@@ -270,8 +271,12 @@ impl Runtime for DockerRuntime {
     }
 
     async fn stop(&self, name: &str) -> anyhow::Result<()> {
-        // The gateway's own shutdown flushes its state; a minute is far more than it needs.
-        let options = StopContainerOptionsBuilder::new().t(60).build();
+        // The gateway's own shutdown flushes its state: give it the grace its container asks for, or a minute.
+        let grace = match self.docker.inspect_container(name, None).await {
+            Ok(inspect) => inspect.config.and_then(|c| c.stop_timeout).unwrap_or(60),
+            Err(_) => 60,
+        };
+        let options = StopContainerOptionsBuilder::new().t(grace.try_into().unwrap_or(60)).build();
         self.docker.stop_container(name, Some(options)).await.with_context(|| format!("stopping {name}"))?;
         Ok(())
     }
@@ -322,6 +327,127 @@ impl Runtime for DockerRuntime {
         let mut content = Vec::new();
         entry.read_to_end(&mut content)?;
         Ok(content)
+    }
+
+    async fn local_image(&self, image: &str) -> anyhow::Result<Option<LocalImage>> {
+        match self.docker.inspect_image(image, None::<bollard::query_parameters::InspectImageOptions>).await {
+            Ok(inspect) => Ok(Some(LocalImage {
+                labels: inspect.config.and_then(|c| c.labels).unwrap_or_default().into_iter().collect(),
+                from_registry: !inspect.repo_digests.unwrap_or_default().is_empty(),
+            })),
+            Err(bollard::errors::Error::DockerResponseServerError { status_code: 404, .. }) => Ok(None),
+            Err(err) => Err(err).with_context(|| format!("inspecting image {image}")),
+        }
+    }
+
+    async fn recreate(&self, from: &str, name: &str, change: &Recreate) -> anyhow::Result<()> {
+        let old = self.docker.inspect_container(from, None).await.with_context(|| format!("inspecting {from}"))?;
+        let config = old.config.unwrap_or_default();
+        let old_image = self
+            .docker
+            .inspect_image(
+                old.image.as_deref().unwrap_or_default(),
+                None::<bollard::query_parameters::InspectImageOptions>,
+            )
+            .await
+            .with_context(|| format!("inspecting the image of {from}"))?
+            .config
+            .unwrap_or_default();
+        let image = change.image.clone().or(config.image.clone());
+        let mut host_config = old.host_config.unwrap_or_default();
+        let mut networking_config = None;
+        let mut hostname = config.hostname.clone();
+        if let Some(target) = &change.network_of {
+            host_config.network_mode = Some(format!("container:{target}"));
+            // A container in another's network namespace takes that container's hostname.
+            hostname = None;
+        } else {
+            // Docker names a container's host after its id unless told otherwise; that name is not a setting.
+            let id = old.id.unwrap_or_default();
+            if hostname.as_deref().is_some_and(|h| id.starts_with(h)) {
+                hostname = None;
+            }
+            let networks = old.network_settings.and_then(|n| n.networks).unwrap_or_default();
+            let mode = host_config.network_mode.as_deref().unwrap_or("default");
+            if !matches!(mode, "default" | "bridge" | "host" | "none") && !mode.starts_with("container:") {
+                let endpoints = networks
+                    .into_iter()
+                    .map(|(network, endpoint)| {
+                        // Only what was asked for carries over; addresses and ids belong to the old endpoint.
+                        let aliases = endpoint.aliases.map(|a| a.into_iter().filter(|a| !id.starts_with(a)).collect());
+                        let settings = EndpointSettings {
+                            aliases,
+                            ipam_config: endpoint.ipam_config,
+                            links: endpoint.links,
+                            driver_opts: endpoint.driver_opts,
+                            ..Default::default()
+                        };
+                        (network, settings)
+                    })
+                    .collect();
+                networking_config = Some(NetworkingConfig { endpoints_config: Some(endpoints) });
+            }
+        }
+        // What the old image supplied is the new image's to supply.
+        let own = |value: Option<Vec<String>>, image: &Option<Vec<String>>| value.filter(|v| Some(v) != image.as_ref());
+        let env = config.env.map(|env| {
+            let inherited = old_image.env.clone().unwrap_or_default();
+            env.into_iter().filter(|e| !inherited.contains(e)).collect()
+        });
+        let image_labels = old_image.labels.clone().unwrap_or_default();
+        let mut labels: BTreeMap<String, String> = config
+            .labels
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|(k, v)| image_labels.get(k) != Some(v))
+            .filter(|(k, _)| !change.drop_label_prefixes.iter().any(|p| k.starts_with(p)))
+            .collect();
+        labels.extend(change.labels.clone());
+        let body = ContainerCreateBody {
+            image,
+            hostname,
+            domainname: config.domainname,
+            user: config.user.filter(|u| Some(u) != old_image.user.as_ref()),
+            env,
+            cmd: own(config.cmd, &old_image.cmd),
+            entrypoint: own(config.entrypoint, &old_image.entrypoint),
+            working_dir: config.working_dir.filter(|w| Some(w) != old_image.working_dir.as_ref()),
+            exposed_ports: own(config.exposed_ports, &old_image.exposed_ports),
+            volumes: own(config.volumes, &old_image.volumes),
+            healthcheck: config.healthcheck.filter(|h| Some(h) != old_image.healthcheck.as_ref()),
+            stop_signal: config.stop_signal.filter(|s| Some(s) != old_image.stop_signal.as_ref()),
+            stop_timeout: config.stop_timeout,
+            tty: config.tty,
+            open_stdin: config.open_stdin,
+            labels: Some(labels.into_iter().collect()),
+            host_config: Some(host_config),
+            networking_config,
+            ..Default::default()
+        };
+        let options = CreateContainerOptionsBuilder::new().name(name).build();
+        self.docker
+            .create_container(Some(options), body)
+            .await
+            .with_context(|| format!("creating container {name} from the settings of {from}"))?;
+        Ok(())
+    }
+
+    async fn sharing_network_of(&self, name: &str) -> anyhow::Result<Vec<String>> {
+        let id = match self.docker.inspect_container(name, None).await {
+            Ok(inspect) => inspect.id.unwrap_or_default(),
+            Err(bollard::errors::Error::DockerResponseServerError { status_code: 404, .. }) => return Ok(vec![]),
+            Err(err) => return Err(err).with_context(|| format!("inspecting container {name}")),
+        };
+        let options = ListContainersOptionsBuilder::new().all(true).build();
+        let containers = self.docker.list_containers(Some(options)).await?;
+        Ok(containers
+            .into_iter()
+            .filter(|c| {
+                let mode = c.host_config.as_ref().and_then(|h| h.network_mode.as_deref()).unwrap_or_default();
+                mode == format!("container:{id}") || mode == format!("container:{name}")
+            })
+            .filter_map(|c| Some(c.names?.into_iter().next()?.trim_start_matches('/').to_string()))
+            .collect())
     }
 }
 

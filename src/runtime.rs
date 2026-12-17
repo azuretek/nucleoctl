@@ -90,6 +90,27 @@ pub struct GatewaySpec {
     pub labels: BTreeMap<String, String>,
 }
 
+/// How a new container differs from the container whose settings it copies.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Recreate {
+    /// The new container's image; the old container's image when `None`.
+    pub image: Option<String>,
+    /// Labels set on the new container, over the old container's own.
+    pub labels: BTreeMap<String, String>,
+    /// The old container's labels that start with any of these are left off.
+    pub drop_label_prefixes: Vec<String>,
+    /// Join this container's network namespace, in place of the old container's networking.
+    pub network_of: Option<String>,
+}
+
+/// An image already on this machine.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct LocalImage {
+    pub labels: BTreeMap<String, String>,
+    /// Whether it came from a registry, so pulling it again is meaningful; a locally built image did not.
+    pub from_registry: bool,
+}
+
 #[allow(async_fn_in_trait)] // only ever used through generics, never as a trait object
 pub trait Runtime {
     /// Every container, running or not, whose image is a gateway image.
@@ -115,6 +136,15 @@ pub trait Runtime {
     async fn exec(&self, name: &str, command: &[String], env: &[String]) -> anyhow::Result<RunOutput>;
     /// Reads one file out of a container, running or not.
     async fn read_file(&self, name: &str, path: &str) -> anyhow::Result<Vec<u8>>;
+    /// An image on this machine, or `None` when it would have to be pulled.
+    async fn local_image(&self, image: &str) -> anyhow::Result<Option<LocalImage>>;
+    /// Creates `name` with every setting of the container `from` (environment, mounts, networks, ports, limits,
+    /// restart policy), changed only as `change` says. Settings the old image supplied are left for the new image
+    /// to supply, so a new release's own environment and health check take effect.
+    async fn recreate(&self, from: &str, name: &str, change: &Recreate) -> anyhow::Result<()>;
+    /// The containers that run inside `name`'s network namespace, which lose their network whenever it restarts.
+    /// Empty when there is no container `name`.
+    async fn sharing_network_of(&self, name: &str) -> anyhow::Result<Vec<String>>;
 }
 
 /// Whether an image reference names the gateway image, from any registry, with any tag or digest.

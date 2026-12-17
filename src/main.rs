@@ -87,6 +87,14 @@ enum Command {
         /// Allow moving to an older release than the one running.
         #[arg(long)]
         allow_downgrade: bool,
+        /// Take over a gateway nucleoctl did not make, such as one Docker Compose runs. The new container keeps
+        /// every setting of the old one and is nucleoctl's from then on.
+        #[arg(long)]
+        adopt: bool,
+        /// Take no copy of the state before the update, because something else backs it up (needed when the state
+        /// is a folder on the host rather than a Docker volume).
+        #[arg(long)]
+        no_state_backup: bool,
         /// Make the update, rather than only printing the plan.
         #[arg(long)]
         apply: bool,
@@ -170,7 +178,17 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             println!("Sign in with the gateway's token, which nucleoctl token prints.");
             Ok(ExitCode::SUCCESS)
         }
-        Command::Update { version, image, container, health_deadline, no_rollback, allow_downgrade, apply } => {
+        Command::Update {
+            version,
+            image,
+            container,
+            health_deadline,
+            no_rollback,
+            allow_downgrade,
+            adopt,
+            no_state_backup,
+            apply,
+        } => {
             let image = match (image, version) {
                 (Some(image), _) => image,
                 (None, Some(version)) => release::image_for_version(release::DEFAULT_IMAGE_REPO, &version),
@@ -182,6 +200,8 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                 health_deadline: std::time::Duration::from_secs(health_deadline),
                 auto_rollback: !no_rollback,
                 allow_downgrade,
+                adopt,
+                state_backup: !no_state_backup,
             };
             let docker = docker::DockerRuntime::connect().await?;
             if !apply {
