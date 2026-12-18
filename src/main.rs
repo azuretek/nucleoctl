@@ -4,6 +4,7 @@
 //!
 //! Exit codes: 0 success, 1 an error, 2 a usage error, 3 the gateway was found but is not running and healthy.
 
+mod build;
 mod docker;
 mod install;
 mod release;
@@ -76,6 +77,14 @@ enum Command {
         /// A full image reference to move to instead of a Núcleo release.
         #[arg(long)]
         image: Option<String>,
+        /// Build the Dockerfile in this folder, whose FROM names a Núcleo release, tag the image
+        /// nucleo-gateway:<release>-local from the release it is built on, and move to it. The build happens even
+        /// when only printing the plan; it changes no container.
+        #[arg(long, value_name = "DIR", conflicts_with_all = ["image", "version"])]
+        build: Option<std::path::PathBuf>,
+        /// A build argument for --build, as NAME=value. Repeat it for more.
+        #[arg(long = "build-arg", value_name = "NAME=value", requires = "build")]
+        build_args: Vec<String>,
         /// The gateway container's name. Found by its image when there is only one.
         #[arg(long)]
         container: Option<String>,
@@ -187,6 +196,8 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
         Command::Update {
             version,
             image,
+            build,
+            build_args,
             container,
             health_deadline,
             no_rollback,
@@ -208,10 +219,19 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                     update::parse_env(&text)?
                 }
             };
-            let image = match (image, version) {
-                (Some(image), _) => image,
-                (None, Some(version)) => release::image_for_version(release::DEFAULT_IMAGE_REPO, &version),
-                (None, None) => release::newest_image(release::DEFAULT_RELEASES_REPO)?,
+            let docker = docker::DockerRuntime::connect().await?;
+            let image = match (build, image, version) {
+                (Some(dir), _, _) => {
+                    let args = build::parse_args(&build_args)?;
+                    println!("Building {}", dir.display());
+                    let tag = build::build(&docker, &dir, &args, &mut |line| println!("  {line}")).await?;
+                    println!("Built {tag}");
+                    println!();
+                    tag
+                }
+                (None, Some(image), _) => image,
+                (None, None, Some(version)) => release::image_for_version(release::DEFAULT_IMAGE_REPO, &version),
+                (None, None, None) => release::newest_image(release::DEFAULT_RELEASES_REPO)?,
             };
             let options = update::UpdateOptions {
                 container,
@@ -223,7 +243,6 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                 state_backup: !no_state_backup,
                 env,
             };
-            let docker = docker::DockerRuntime::connect().await?;
             if !apply {
                 let prepared = update::prepare(&docker, &options).await?;
                 print_plan("update", "update", &update::plan_update(&prepared, &options));

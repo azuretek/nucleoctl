@@ -62,6 +62,14 @@ If the new version's health check fails, the container stops, or `--health-deadl
 
 Containers that run in the gateway's network namespace (Docker's `network_mode: container:` or Compose's `network_mode: service:`), such as a socket proxy, lose their network whenever the gateway restarts. `update` and `rollback` recreate them after the gateway is healthy, so they join the container running now.
 
+### Build a local image
+
+An install that adds its own tools to the gateway keeps a Dockerfile whose `FROM` names a Núcleo release. `--build DIR` builds that folder's Dockerfile, tags the image `nucleo-gateway:<release>-local` from the release it is built on, and moves to it; `--build-arg NAME=value` passes build arguments. The build happens even when `update` only prints its plan, and it changes no container. A folder with a `.dockerignore` is refused for now; build that one with `docker build` and pass the image to `--image`.
+
+```
+$ nucleoctl update --build ./gateway --apply
+```
+
 ### Adopt a gateway nucleoctl did not make
 
 `update` changes only a gateway `nucleoctl install` made, unless you pass `--adopt`. With it, `update` takes over a gateway something else runs, such as Docker Compose: the new container keeps every setting of the old one, carries nucleoctl's label, and drops the Compose labels, so `nucleoctl` owns it from then on. Stop recreating it with the tool that made it, or the two will undo each other. `rollback` returns the original container exactly as it was.
