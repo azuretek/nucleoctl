@@ -59,13 +59,18 @@ jobs:
         if: contains(matrix.target, 'linux-musl')
         run: sudo apt-get update -q && sudo apt-get install -y -q musl-tools
       - run: cargo test --locked --target ${{ matrix.target }}
+      # A build on main is published as v<version>-dev.<run number>, so it says so; any other build says the crate's version.
+      - name: stamp the release version
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        shell: bash
+        run: echo "NUCLEOCTL_VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)-dev.${{ github.run_number }}" >> "$GITHUB_ENV"
       - run: cargo build --locked --release --target ${{ matrix.target }}
       - name: the built binary runs here
         run: |
           set -u
           bin="target/${{ matrix.target }}/release/nucleoctl${{ matrix.exe }}"
           "$bin" --version | tee version.txt
-          grep -qx "nucleoctl $(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)" version.txt
+          grep -qx "nucleoctl ${NUCLEOCTL_VERSION:-$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)}" version.txt
 
           # Runs a command that must exit 1 with a given message. Each check fails the step on its own: under
           # `bash -e`, a false test on the left of `&&` mid-script would not.
@@ -286,6 +291,19 @@ jobs:
           at "$NEWEST"
           reaches
           test -z "$(docker ps -aq --filter name=-previous)" || { echo "a kept container was left behind" >&2; exit 1; }
+      - name: self-update moves a copy of nucleoctl to the newest release, checked against SHA256SUMS
+        run: |
+          copy="$RUNNER_TEMP/self-update/nucleoctl"
+          mkdir -p "$(dirname "$copy")" && cp "$NUCLEOCTL" "$copy"
+          newest=$(gh release list --repo "$GITHUB_REPOSITORY" --limit 1 --json tagName --jq '.[0].tagName')
+          plan=$("$copy" self-update)
+          grep -q "from release ${newest#v} " <<< "$plan" || { echo "$plan" >&2; exit 1; }
+          cmp -s "$copy" "$NUCLEOCTL" || { echo "planning changed the binary" >&2; exit 1; }
+          if "$copy" self-update --version v0.0.0-none --apply; then echo "updated to a release that does not exist" >&2; exit 1; fi
+          "$copy" self-update --apply
+          gh release download "$newest" --repo "$GITHUB_REPOSITORY" -p nucleoctl-x86_64-unknown-linux-musl -D "$RUNNER_TEMP/expected"
+          cmp "$copy" "$RUNNER_TEMP/expected/nucleoctl-x86_64-unknown-linux-musl" || { echo "the binary is not the release's" >&2; exit 1; }
+          test ! -e "$copy.new" || { echo "the download was left beside the binary" >&2; exit 1; }
       - name: gateway log on failure
         if: failure()
         run: docker logs nucleo-gateway 2>&1 | tail -50
