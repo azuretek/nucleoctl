@@ -316,6 +316,9 @@ mod tests {
         async fn logs_tail(&self, _: &str, _: usize) -> anyhow::Result<String> {
             unreachable!()
         }
+        async fn definition(&self, _: &str) -> anyhow::Result<crate::spec::Service> {
+            unreachable!()
+        }
         async fn exec_input(&self, _: &str, _: &[String], _: &[u8]) -> anyhow::Result<RunOutput> {
             unreachable!()
         }

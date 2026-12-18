@@ -177,6 +177,8 @@ pub trait Runtime {
     /// Runs a command in a running container with `input` on its standard input, so a value never appears in its
     /// arguments or environment.
     async fn exec_input(&self, name: &str, command: &[String], input: &[u8]) -> anyhow::Result<RunOutput>;
+    /// A container's definition as nucleoctl writes it down, its environment by name only.
+    async fn definition(&self, name: &str) -> anyhow::Result<crate::spec::Service>;
     /// The names in a container's environment, and whether each came from its image.
     async fn env_names(&self, name: &str) -> anyhow::Result<Vec<EnvName>>;
     /// Reads one file out of a container, running or not.
