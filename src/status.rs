@@ -46,17 +46,39 @@ impl Status {
 }
 
 /// Reads the status of the gateway named `container`, or of the only gateway there is when no name is given.
+/// How long status waits for volume sizes. Docker measures them by walking every volume, which on a busy host can take
+/// minutes; status reports what it has rather than wait.
+const SIZES_DEADLINE: std::time::Duration = std::time::Duration::from_secs(10);
+
 pub async fn status<R: Runtime>(runtime: &R, container: Option<&str>) -> anyhow::Result<Status> {
+    status_within(runtime, container, SIZES_DEADLINE).await
+}
+
+async fn status_within<R: Runtime>(
+    runtime: &R,
+    container: Option<&str>,
+    sizes_deadline: std::time::Duration,
+) -> anyhow::Result<Status> {
     let name = match container {
         Some(name) => name.to_string(),
         None => find_the_gateway(runtime).await?,
     };
     let detail = runtime.container(&name).await?.ok_or_else(|| anyhow!("there is no container named {name}"))?;
     let mut warnings = Vec::new();
-    let sizes = match runtime.volume_sizes().await {
-        Ok(sizes) => sizes,
-        Err(err) => {
+    // A gateway with no named volume has no sizes to show, so Docker is not asked to measure anything.
+    let measure =
+        async { if detail.volumes.is_empty() { Ok(Default::default()) } else { runtime.volume_sizes().await } };
+    let sizes = match tokio::time::timeout(sizes_deadline, measure).await {
+        Ok(Ok(sizes)) => sizes,
+        Ok(Err(err)) => {
             warnings.push(format!("volume sizes are unavailable: {err:#}"));
+            Default::default()
+        }
+        Err(_) => {
+            warnings.push(format!(
+                "volume sizes are unavailable: Docker did not measure them within {} seconds",
+                sizes_deadline.as_secs_f64()
+            ));
             Default::default()
         }
     };
@@ -186,6 +208,8 @@ mod tests {
         gateways: Vec<Container>,
         details: Vec<ContainerDetail>,
         sizes: Option<BTreeMap<String, i64>>,
+        /// Measuring volumes takes this long, as it can on a busy host.
+        slow: Option<std::time::Duration>,
     }
 
     impl Runtime for Fake {
@@ -196,6 +220,9 @@ mod tests {
             Ok(self.details.iter().find(|d| d.name == name).cloned())
         }
         async fn volume_sizes(&self) -> anyhow::Result<BTreeMap<String, i64>> {
+            if let Some(slow) = self.slow {
+                tokio::time::sleep(slow).await;
+            }
             self.sizes.clone().ok_or_else(|| anyhow!("this runtime cannot measure volumes"))
         }
         // status never changes anything, so none of these is reached.
@@ -289,7 +316,7 @@ mod tests {
     }
 
     fn block_on<F: std::future::Future>(future: F) -> F::Output {
-        tokio::runtime::Builder::new_current_thread().build().unwrap().block_on(future)
+        tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap().block_on(future)
     }
 
     #[test]
@@ -299,6 +326,7 @@ mod tests {
             gateways: vec![c],
             details: vec![d],
             sizes: Some([("gateway-state".into(), 3 * 1024 * 1024)].into()),
+            slow: None,
         };
         let s = block_on(status(&fake, None)).unwrap();
         assert_eq!(s.container, "home");
@@ -339,18 +367,21 @@ mod tests {
     fn unhealthy_or_stopped_is_not_healthy_and_no_health_check_is() {
         let (c, mut d) = gateway("home");
         d.health = Some("unhealthy".into());
-        let fake = Fake { gateways: vec![c.clone()], details: vec![d.clone()], sizes: Some(Default::default()) };
+        let fake =
+            Fake { gateways: vec![c.clone()], details: vec![d.clone()], sizes: Some(Default::default()), slow: None };
         assert!(!block_on(status(&fake, None)).unwrap().is_healthy());
         d.state = "exited".into();
-        let fake = Fake { gateways: vec![c.clone()], details: vec![d.clone()], sizes: Some(Default::default()) };
+        let fake =
+            Fake { gateways: vec![c.clone()], details: vec![d.clone()], sizes: Some(Default::default()), slow: None };
         let stopped = block_on(status(&fake, None)).unwrap();
         assert!(!stopped.is_healthy());
         assert_eq!(stopped.health, None, "a stopped container's last health verdict is not shown");
         d.health = None;
-        let fake = Fake { gateways: vec![c.clone()], details: vec![d.clone()], sizes: Some(Default::default()) };
+        let fake =
+            Fake { gateways: vec![c.clone()], details: vec![d.clone()], sizes: Some(Default::default()), slow: None };
         assert!(!block_on(status(&fake, None)).unwrap().is_healthy());
         d.state = "running".into();
-        let fake = Fake { gateways: vec![c], details: vec![d], sizes: Some(Default::default()) };
+        let fake = Fake { gateways: vec![c], details: vec![d], sizes: Some(Default::default()), slow: None };
         assert!(block_on(status(&fake, None)).unwrap().is_healthy());
     }
 
@@ -358,7 +389,7 @@ mod tests {
     fn what_cannot_be_read_becomes_a_warning_not_a_blank() {
         let (c, mut d) = gateway("home");
         d.image_labels.clear();
-        let fake = Fake { gateways: vec![c], details: vec![d], sizes: None };
+        let fake = Fake { gateways: vec![c], details: vec![d], sizes: None, slow: None };
         let s = block_on(status(&fake, None)).unwrap();
         assert_eq!(s.volumes[0].size_bytes, None);
         assert_eq!(s.warnings.len(), 2, "{:?}", s.warnings);
@@ -368,9 +399,36 @@ mod tests {
     }
 
     #[test]
+    fn slow_volume_sizes_become_a_warning_not_a_wait() {
+        let (c, d) = gateway("home");
+        let fake = Fake {
+            gateways: vec![c],
+            details: vec![d],
+            sizes: Some(Default::default()),
+            slow: Some(std::time::Duration::from_secs(5)),
+        };
+        let started = std::time::Instant::now();
+        let s = block_on(status_within(&fake, None, std::time::Duration::from_millis(50))).unwrap();
+        assert!(started.elapsed() < std::time::Duration::from_secs(2), "status waited {:?}", started.elapsed());
+        assert_eq!(s.volumes[0].size_bytes, None);
+        assert!(s.warnings.iter().any(|w| w.contains("did not measure them within 0.05 seconds")), "{:?}", s.warnings);
+
+        let (c, mut d) = gateway("home");
+        d.volumes.clear();
+        let fake =
+            Fake { gateways: vec![c], details: vec![d], sizes: None, slow: Some(std::time::Duration::from_secs(5)) };
+        let s = block_on(status_within(&fake, None, std::time::Duration::from_secs(10))).unwrap();
+        assert!(
+            s.warnings.iter().all(|w| !w.contains("volume sizes")),
+            "no volume, so nothing is measured: {:?}",
+            s.warnings
+        );
+    }
+
+    #[test]
     fn json_output_names_every_field() {
         let (c, d) = gateway("home");
-        let fake = Fake { gateways: vec![c], details: vec![d], sizes: Some(Default::default()) };
+        let fake = Fake { gateways: vec![c], details: vec![d], sizes: Some(Default::default()), slow: None };
         let value = serde_json::to_value(block_on(status(&fake, None)).unwrap()).unwrap();
         for key in
             ["container", "state", "health", "image", "digest", "version", "pin", "revision", "volumes", "warnings"]
