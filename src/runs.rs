@@ -50,6 +50,8 @@ pub struct Run {
     pub id: String,
     pub state: String,
     pub log: PathBuf,
+    /// The run's "Warning: " lines, such as a model probe that failed while the run itself succeeded.
+    pub warnings: Vec<String>,
 }
 
 impl Run {
@@ -63,27 +65,22 @@ impl Run {
 
 /// One run, as text.
 pub fn render(run: &Run) -> String {
-    format!(
-        "{:<10} {}
-{:<10} {}
-{:<10} {}
-",
-        "Run",
-        run.id,
-        "State",
-        run.state,
-        "Log",
-        run.log.display()
-    )
+    let mut out =
+        format!("{:<10} {}\n{:<10} {}\n{:<10} {}\n", "Run", run.id, "State", run.state, "Log", run.log.display());
+    for warning in &run.warnings {
+        out.push_str(&format!("{:<10} {warning}\n", "Warning"));
+    }
+    out
 }
 
 /// The last run, as a line under the gateway's status.
 pub fn render_last(run: &Run) -> String {
-    format!(
-        "{:<10} {}: {}
-",
-        "Last run", run.id, run.state
-    )
+    let warnings = match run.warnings.len() {
+        0 => String::new(),
+        1 => " (1 warning)".into(),
+        n => format!(" ({n} warnings)"),
+    };
+    format!("{:<10} {}: {}{warnings}\n", "Last run", run.id, run.state)
 }
 
 /// One run by id.
@@ -102,7 +99,13 @@ pub fn read(root: &Path, id: &str) -> anyhow::Result<Run> {
         state = "failed: it stopped without recording how it ended".to_string();
         write_state(&dir, &state)?;
     }
-    Ok(Run { id: id.to_string(), state, log: dir.join("log") })
+    let warnings = fs::read_to_string(dir.join("log"))
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|l| l.strip_prefix("Warning: "))
+        .map(str::to_string)
+        .collect();
+    Ok(Run { id: id.to_string(), state, log: dir.join("log"), warnings })
 }
 
 /// Every run's id, oldest first.
@@ -387,6 +390,11 @@ mod tests {
         assert_eq!(read(&root.0, "20261217T231530Z-0001").unwrap().state, "running");
         running.finish(&Ok(()));
         assert!(read(&root.0, "20261217T231530Z-0001").unwrap().done());
+        let log = runs_dir(&root.0).join("20261217T231530Z-0001").join("log");
+        fs::write(log, "Updated.\nWarning: model probe failed: quota\n").unwrap();
+        let run = read(&root.0, "20261217T231530Z-0001").unwrap();
+        assert_eq!(run.warnings, ["model probe failed: quota"]);
+        assert!(render_last(&run).ends_with("done (1 warning)\n"), "{}", render_last(&run));
 
         root.run("20261217T231600Z-0002", "starting");
         let running = begin(&root.0, "20261217T231600Z-0002").unwrap();

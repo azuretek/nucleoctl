@@ -126,6 +126,10 @@ enum Command {
         /// (NUCLEOCTL_STATE_DIR to choose it), and nucleoctl status shows them.
         #[arg(long, requires = "apply")]
         detach: bool,
+        /// After it succeeds, ask the gateway for one model answer, from MODEL (provider/model) or the default
+        /// model, and report how it went. A failed probe is a warning: the command still succeeds.
+        #[arg(long, value_name = "MODEL", num_args = 0..=1, default_missing_value = "")]
+        probe_model: Option<String>,
         /// The detached run this process is; set by --detach.
         #[arg(long = "run-id", hide = true)]
         run_id: Option<String>,
@@ -146,6 +150,10 @@ enum Command {
         /// (NUCLEOCTL_STATE_DIR to choose it), and nucleoctl status shows them.
         #[arg(long, requires = "apply")]
         detach: bool,
+        /// After it succeeds, ask the gateway for one model answer, from MODEL (provider/model) or the default
+        /// model, and report how it went. A failed probe is a warning: the command still succeeds.
+        #[arg(long, value_name = "MODEL", num_args = 0..=1, default_missing_value = "")]
+        probe_model: Option<String>,
         /// The detached run this process is; set by --detach.
         #[arg(long = "run-id", hide = true)]
         run_id: Option<String>,
@@ -453,6 +461,7 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             no_state_backup,
             env_file,
             apply,
+            probe_model,
             ..
         } => {
             let env = match env_file {
@@ -494,7 +503,9 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             };
             if !apply {
                 let prepared = update::prepare(&docker, &options).await?;
-                print_plan("update", "update", &update::plan_update(&prepared, &options));
+                let mut steps = update::plan_update(&prepared, &options);
+                steps.extend(probe_step(probe_model.as_deref()));
+                print_plan("update", "update", &steps);
                 return Ok(ExitCode::SUCCESS);
             }
             let updated = update::apply_update(&docker, &options, &mut |line| println!("{line}")).await?;
@@ -511,19 +522,23 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                     updated.to.as_deref().unwrap_or("an unknown version")
                 );
             }
+            probe(&docker, options.container, probe_model.as_deref()).await;
             Ok(ExitCode::SUCCESS)
         }
-        Command::Rollback { container, health_deadline, apply, .. } => {
+        Command::Rollback { container, health_deadline, apply, probe_model, .. } => {
             let docker = docker::DockerRuntime::connect().await?;
             let plan = update::prepare_rollback(&docker, container.as_deref()).await?;
             if !apply {
-                print_plan("rollback", "roll back", &update::plan_rollback(&plan));
+                let mut steps = update::plan_rollback(&plan);
+                steps.extend(probe_step(probe_model.as_deref()));
+                print_plan("rollback", "roll back", &steps);
                 return Ok(ExitCode::SUCCESS);
             }
             let deadline = std::time::Duration::from_secs(health_deadline);
             update::apply_rollback(&docker, &plan, deadline, &mut |line| println!("{line}")).await?;
             println!();
             println!("Rolled back.");
+            probe(&docker, container, probe_model.as_deref()).await;
             Ok(ExitCode::SUCCESS)
         }
         Command::SelfUpdate { version, apply } => {
@@ -546,6 +561,29 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             println!("{}", install::token(&docker, container.as_deref()).await?);
             Ok(ExitCode::SUCCESS)
         }
+    }
+}
+
+/// The plan's last step when a model probe is asked for.
+fn probe_step(model: Option<&str>) -> Option<String> {
+    let which = match model? {
+        "" => "the default model".to_string(),
+        model => model.to_string(),
+    };
+    Some(format!("Then ask {which} for one answer through the gateway; a failure is a warning, not a rollback"))
+}
+
+/// Runs the model probe when it is asked for, and reports it. Never fails: a provider can be down for reasons no
+/// release causes.
+async fn probe(docker: &docker::DockerRuntime, container: Option<String>, model: Option<&str>) {
+    let Some(model) = model else { return };
+    let name = match gateway_name(docker, container).await {
+        Ok(name) => name,
+        Err(err) => return println!("Warning: model probe skipped: {err:#}"),
+    };
+    match update::probe_model(docker, &name, Some(model).filter(|m| !m.is_empty())).await {
+        Ok(said) => println!("Model probe: {said}"),
+        Err(said) => println!("Warning: model probe failed: {said}"),
     }
 }
 
