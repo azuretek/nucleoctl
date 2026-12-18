@@ -103,6 +103,23 @@ pub struct Recreate {
     pub network_of: Option<String>,
     /// Environment variables set on the new container, each replacing the old container's value for that name.
     pub env: BTreeMap<String, String>,
+    /// Environment variables the old container set that the new one leaves out.
+    pub unset: Vec<String>,
+}
+
+/// A variable in a container's environment, by name only: nucleoctl never reads a value back out.
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct EnvName {
+    pub name: String,
+    /// Supplied by the image rather than set on the container.
+    pub from_image: bool,
+}
+
+/// A container's `NAME=value` environment without the variables `unset` names.
+pub fn without(env: Vec<String>, unset: &[String]) -> Vec<String> {
+    env.into_iter()
+        .filter(|e| !unset.iter().any(|n| e.split_once('=').map_or(e.as_str(), |(name, _)| name) == n))
+        .collect()
 }
 
 /// A container's `NAME=value` environment with `set` applied: a name in `set` takes its value from there, and every
@@ -157,6 +174,11 @@ pub trait Runtime {
     async fn remove_container(&self, name: &str) -> anyhow::Result<()>;
     /// Runs a command inside a running container; `env` is set for that command alone.
     async fn exec(&self, name: &str, command: &[String], env: &[String]) -> anyhow::Result<RunOutput>;
+    /// Runs a command in a running container with `input` on its standard input, so a value never appears in its
+    /// arguments or environment.
+    async fn exec_input(&self, name: &str, command: &[String], input: &[u8]) -> anyhow::Result<RunOutput>;
+    /// The names in a container's environment, and whether each came from its image.
+    async fn env_names(&self, name: &str) -> anyhow::Result<Vec<EnvName>>;
     /// Reads one file out of a container, running or not.
     async fn read_file(&self, name: &str, path: &str) -> anyhow::Result<Vec<u8>>;
     /// An image on this machine, or `None` when it would have to be pulled.

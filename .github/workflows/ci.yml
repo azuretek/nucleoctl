@@ -291,6 +291,28 @@ jobs:
           at "$NEWEST"
           reaches
           test -z "$(docker ps -aq --filter name=-previous)" || { echo "a kept container was left behind" >&2; exit 1; }
+          # env and secret: values go in on standard input and never come out in anything nucleoctl prints.
+          out="$RUNNER_TEMP/env-secret.txt"
+          value="v-$(openssl rand -hex 8)"; secret="s-$(openssl rand -hex 8)"
+          {
+            "$NUCLEOCTL" env set EXAMPLE_SETTING --no-state-backup
+            printf '%s\n' "$value" | "$NUCLEOCTL" env set EXAMPLE_SETTING --no-state-backup --health-deadline 600 --apply
+            "$NUCLEOCTL" env list
+            "$NUCLEOCTL" secret set EXAMPLE_API_KEY
+            printf '%s\n' "$secret" | "$NUCLEOCTL" secret set EXAMPLE_API_KEY --apply
+            "$NUCLEOCTL" secret list
+          } > "$out" 2>&1 || { cat "$out" >&2; exit 1; }
+          [ "$(inside 'printf %s "$EXAMPLE_SETTING"')" = "$value" ] || { echo "the variable was not set" >&2; exit 1; }
+          grep -qx EXAMPLE_SETTING "$out" && grep -q '^secret EXAMPLE_API_KEY$' "$out" || { cat "$out" >&2; exit 1; }
+          at "$NEWEST"
+          reaches
+          "$NUCLEOCTL" env unset EXAMPLE_SETTING --no-state-backup --health-deadline 600 --apply >> "$out" 2>&1
+          [ -z "$(inside 'printf %s "${EXAMPLE_SETTING:-}"')" ] || { echo "the variable was not unset" >&2; exit 1; }
+          "$NUCLEOCTL" secret rm EXAMPLE_API_KEY --apply >> "$out" 2>&1
+          if "$NUCLEOCTL" secret list | grep -q EXAMPLE_API_KEY; then echo "the secret was not removed" >&2; exit 1; fi
+          cat "$out"
+          if grep -qF -e "$value" -e "$secret" "$out"; then echo "a value was printed" >&2; exit 1; fi
+          reaches
       - name: self-update moves a copy of nucleoctl to the newest release, checked against SHA256SUMS
         run: |
           copy="$RUNNER_TEMP/self-update/nucleoctl"

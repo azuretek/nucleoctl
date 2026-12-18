@@ -196,6 +196,12 @@ mod tests {
         async fn logs_tail(&self, _: &str, _: usize) -> anyhow::Result<String> {
             unreachable!()
         }
+        async fn exec_input(&self, _: &str, _: &[String], _: &[u8]) -> anyhow::Result<RunOutput> {
+            unreachable!()
+        }
+        async fn env_names(&self, _: &str) -> anyhow::Result<Vec<crate::runtime::EnvName>> {
+            unreachable!()
+        }
         async fn pull(&self, _: &str, _: &mut dyn FnMut(&str)) -> anyhow::Result<()> {
             unreachable!()
         }

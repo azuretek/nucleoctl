@@ -21,8 +21,8 @@ use bollard::query_parameters::{
 use futures_util::{StreamExt, TryStreamExt};
 
 use crate::runtime::{
-    Container, ContainerDetail, GatewaySpec, LocalImage, OneOff, PortMapping, Recreate, RunOutput, Runtime,
-    VolumeMount, is_gateway_image, with_env,
+    Container, ContainerDetail, EnvName, GatewaySpec, LocalImage, OneOff, PortMapping, Recreate, RunOutput, Runtime,
+    VolumeMount, is_gateway_image, with_env, without,
 };
 
 /// Seconds as the Docker API counts health check durations, in nanoseconds.
@@ -359,6 +359,56 @@ impl Runtime for DockerRuntime {
         Ok(collect(code, logs))
     }
 
+    async fn exec_input(&self, name: &str, command: &[String], input: &[u8]) -> anyhow::Result<RunOutput> {
+        use tokio::io::AsyncWriteExt as _;
+        let config = ExecConfig {
+            cmd: Some(command.to_vec()),
+            attach_stdin: Some(true),
+            attach_stdout: Some(true),
+            attach_stderr: Some(true),
+            ..Default::default()
+        };
+        let exec = self.docker.create_exec(name, config).await.with_context(|| format!("exec in {name}"))?;
+        let mut logs = Vec::new();
+        if let StartExecResults::Attached { mut output, input: mut stdin } =
+            self.docker.start_exec(&exec.id, None::<StartExecOptions>).await?
+        {
+            stdin.write_all(input).await.context("writing to the command's standard input")?;
+            stdin.shutdown().await.context("closing the command's standard input")?;
+            drop(stdin);
+            while let Some(chunk) = output.next().await {
+                logs.push(chunk?);
+            }
+        }
+        let code = self.docker.inspect_exec(&exec.id).await?.exit_code.unwrap_or(-1);
+        Ok(collect(code, logs))
+    }
+
+    async fn env_names(&self, name: &str) -> anyhow::Result<Vec<EnvName>> {
+        let container =
+            self.docker.inspect_container(name, None).await.with_context(|| format!("inspecting {name}"))?;
+        let config = container.config.unwrap_or_default();
+        let image = self
+            .docker
+            .inspect_image(
+                config.image.as_deref().unwrap_or_default(),
+                None::<bollard::query_parameters::InspectImageOptions>,
+            )
+            .await
+            .with_context(|| format!("inspecting the image of {name}"))?;
+        let inherited = image.config.and_then(|c| c.env).unwrap_or_default();
+        // Only names leave this function; values stay in Docker.
+        Ok(config
+            .env
+            .unwrap_or_default()
+            .iter()
+            .map(|e| EnvName {
+                name: e.split_once('=').map_or(e.as_str(), |(n, _)| n).to_string(),
+                from_image: inherited.contains(e),
+            })
+            .collect())
+    }
+
     async fn read_file(&self, name: &str, path: &str) -> anyhow::Result<Vec<u8>> {
         let options = DownloadFromContainerOptionsBuilder::new().path(path).build();
         let chunks: Vec<bytes::Bytes> = self
@@ -439,7 +489,7 @@ impl Runtime for DockerRuntime {
         let own = |value: Option<Vec<String>>, image: &Option<Vec<String>>| value.filter(|v| Some(v) != image.as_ref());
         let inherited = old_image.env.clone().unwrap_or_default();
         let env: Vec<String> = config.env.unwrap_or_default().into_iter().filter(|e| !inherited.contains(e)).collect();
-        let env = Some(with_env(env, &change.env));
+        let env = Some(without(with_env(env, &change.env), &change.unset));
         let image_labels = old_image.labels.clone().unwrap_or_default();
         let mut labels: BTreeMap<String, String> = config
             .labels

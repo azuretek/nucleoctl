@@ -11,6 +11,7 @@ mod install;
 mod release;
 mod runs;
 mod runtime;
+mod secrets;
 mod self_update;
 mod status;
 mod update;
@@ -20,7 +21,7 @@ use std::path::Path;
 use std::process::ExitCode;
 
 use anyhow::Context;
-use clap::{Parser, Subcommand};
+use clap::{Args, Parser, Subcommand};
 
 /// The name kubectl looks for on PATH to run `kubectl nucleo <command>`.
 const KUBECTL_PLUGIN_NAME: &str = "kubectl-nucleo";
@@ -159,11 +160,138 @@ enum Command {
         #[arg(long)]
         apply: bool,
     },
+    /// The gateway's environment variables: name them, or set or unset them by recreating the gateway on its own
+    /// image, with rollback.
+    Env {
+        #[command(subcommand)]
+        action: EnvAction,
+    },
+    /// The gateway's own secret store, which needs no restart: name, set, import or remove entries. Values are read
+    /// from standard input or a file and never printed.
+    Secret {
+        #[command(subcommand)]
+        action: SecretAction,
+    },
     /// Print the gateway's sign-in token.
     Token {
         /// The gateway container's name. Found by its image when there is only one.
         #[arg(long)]
         container: Option<String>,
+    },
+}
+
+#[derive(Args)]
+struct Roll {
+    /// The gateway container's name. Found by its image when there is only one.
+    #[arg(long)]
+    container: Option<String>,
+    /// How long the recreated gateway has to become healthy, in seconds.
+    #[arg(long, default_value_t = update::DEFAULT_HEALTH_DEADLINE_SECS)]
+    health_deadline: u64,
+    /// Leave a failed change in place for inspection instead of rolling back by itself.
+    #[arg(long)]
+    no_rollback: bool,
+    /// Take over a gateway nucleoctl did not make, as update --adopt does.
+    #[arg(long)]
+    adopt: bool,
+    /// Take no copy of the state first, as update --no-state-backup does.
+    #[arg(long)]
+    no_state_backup: bool,
+    /// Make the change, rather than only printing the plan.
+    #[arg(long)]
+    apply: bool,
+    /// Do the work in a process of its own that outlives this one, as update --detach does.
+    #[arg(long, requires = "apply")]
+    detach: bool,
+    /// The detached run this process is; set by --detach.
+    #[arg(long = "run-id", hide = true)]
+    run_id: Option<String>,
+}
+
+#[derive(Subcommand)]
+enum EnvAction {
+    /// Name the gateway's environment variables, never showing a value.
+    List {
+        /// The gateway container's name. Found by its image when there is only one.
+        #[arg(long)]
+        container: Option<String>,
+        /// Print JSON instead of text.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Set environment variables by recreating the gateway on its own image, rolling back if it does not come back
+    /// healthy. Prints the plan; changes nothing without --apply.
+    Set {
+        /// The variable to set. Its value is read from standard input with --apply, so it never appears in a
+        /// command line.
+        #[arg(required_unless_present = "from", conflicts_with = "from")]
+        name: Option<String>,
+        /// Set every NAME=value line in this file, or in standard input with -.
+        #[arg(long, value_name = "FILE")]
+        from: Option<std::path::PathBuf>,
+        #[command(flatten)]
+        roll: Roll,
+    },
+    /// Remove environment variables the gateway's container sets, by recreating it on its own image. Prints the
+    /// plan; changes nothing without --apply.
+    Unset {
+        #[arg(required = true)]
+        names: Vec<String>,
+        #[command(flatten)]
+        roll: Roll,
+    },
+}
+
+#[derive(Subcommand)]
+enum SecretAction {
+    /// Name the entries in the gateway's secret store and their kinds, never showing a value.
+    List {
+        /// The gateway container's name. Found by its image when there is only one.
+        #[arg(long)]
+        container: Option<String>,
+        /// Print JSON instead of text.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Store one value in the gateway's secret store, read from standard input with --apply; the gateway uses it
+    /// without a restart. Prints the plan; changes nothing without --apply.
+    Set {
+        name: String,
+        /// A write-only credential, or a setting the store will show.
+        #[arg(long, default_value = "secret", value_parser = secrets::KINDS)]
+        kind: String,
+        /// The gateway container's name. Found by its image when there is only one.
+        #[arg(long)]
+        container: Option<String>,
+        /// Store it, rather than only printing the plan.
+        #[arg(long)]
+        apply: bool,
+    },
+    /// Import dotenv NAME=value lines from a file, or standard input with -. Each entry keeps its kind; a new one is
+    /// a secret when its name ends like a credential's (_API_KEY, _TOKEN, _PASSWORD, _SECRET). Prints the plan;
+    /// changes nothing without --apply.
+    Import {
+        file: std::path::PathBuf,
+        /// Give every imported entry this kind.
+        #[arg(long, value_parser = secrets::KINDS)]
+        kind: Option<String>,
+        /// The gateway container's name. Found by its image when there is only one.
+        #[arg(long)]
+        container: Option<String>,
+        /// Import, rather than only printing the plan.
+        #[arg(long)]
+        apply: bool,
+    },
+    /// Remove entries from the gateway's secret store. Prints the plan; changes nothing without --apply.
+    Rm {
+        #[arg(required = true)]
+        names: Vec<String>,
+        /// The gateway container's name. Found by its image when there is only one.
+        #[arg(long)]
+        container: Option<String>,
+        /// Remove them, rather than only printing the plan.
+        #[arg(long)]
+        apply: bool,
     },
 }
 
@@ -222,6 +350,10 @@ impl Command {
         match self {
             Command::Update { detach: true, env_file, .. } => Some(env_file.as_deref() == Some(Path::new("-"))),
             Command::Rollback { detach: true, .. } => Some(false),
+            Command::Env { action: EnvAction::Set { name, from, roll } } if roll.detach => {
+                Some(name.is_some() || from.as_deref() == Some(Path::new("-")))
+            }
+            Command::Env { action: EnvAction::Unset { roll, .. } } if roll.detach => Some(false),
             _ => None,
         }
     }
@@ -229,6 +361,9 @@ impl Command {
     fn run_id(&self) -> Option<&str> {
         match self {
             Command::Update { run_id, .. } | Command::Rollback { run_id, .. } => run_id.as_deref(),
+            Command::Env { action: EnvAction::Set { roll, .. } | EnvAction::Unset { roll, .. } } => {
+                roll.run_id.as_deref()
+            }
             _ => None,
         }
     }
@@ -355,6 +490,7 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                 adopt,
                 state_backup: !no_state_backup,
                 env,
+                unset: vec![],
             };
             if !apply {
                 let prepared = update::prepare(&docker, &options).await?;
@@ -403,12 +539,159 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             self_update::apply(&plan, &mut |line| println!("{line}"))?;
             Ok(ExitCode::SUCCESS)
         }
+        Command::Env { action } => env_command(action).await,
+        Command::Secret { action } => secret_command(action).await,
         Command::Token { container } => {
             let docker = docker::DockerRuntime::connect().await?;
             println!("{}", install::token(&docker, container.as_deref()).await?);
             Ok(ExitCode::SUCCESS)
         }
     }
+}
+
+/// The named container, or the only gateway there is.
+async fn gateway_name(docker: &docker::DockerRuntime, container: Option<String>) -> anyhow::Result<String> {
+    match container {
+        Some(name) => Ok(name),
+        None => status::find_the_gateway(docker).await,
+    }
+}
+
+/// A file's text, or standard input's with `-`.
+fn read_text(path: &Path) -> anyhow::Result<String> {
+    if path.as_os_str() == "-" {
+        std::io::read_to_string(std::io::stdin()).context("reading standard input")
+    } else {
+        std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))
+    }
+}
+
+/// One value from standard input, without the newline that ends it.
+fn read_value() -> anyhow::Result<String> {
+    let text = std::io::read_to_string(std::io::stdin()).context("reading the value from standard input")?;
+    let text = text.strip_suffix('\n').unwrap_or(&text);
+    Ok(text.strip_suffix('\r').unwrap_or(text).to_string())
+}
+
+async fn env_command(action: EnvAction) -> anyhow::Result<ExitCode> {
+    use runtime::Runtime as _;
+    let docker = docker::DockerRuntime::connect().await?;
+    let (env, unset, roll) = match action {
+        EnvAction::List { container, json } => {
+            let names = docker.env_names(&gateway_name(&docker, container).await?).await?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&names)?);
+            } else {
+                for n in &names {
+                    println!("{}{}", n.name, if n.from_image { "  (from the image)" } else { "" });
+                }
+            }
+            return Ok(ExitCode::SUCCESS);
+        }
+        EnvAction::Set { name, from, roll } => {
+            let env = match (name, from) {
+                (Some(name), _) => {
+                    if !update::is_env_name(&name) {
+                        anyhow::bail!("{name:?} is not a variable name");
+                    }
+                    // A plan names the variable; only --apply reads its value.
+                    let value = if roll.apply { read_value()? } else { String::new() };
+                    std::collections::BTreeMap::from([(name, value)])
+                }
+                (None, Some(path)) => update::parse_env(&read_text(&path)?)?,
+                (None, None) => anyhow::bail!("name a variable, or pass --from"),
+            };
+            (env, vec![], roll)
+        }
+        EnvAction::Unset { names, roll } => (Default::default(), names, roll),
+    };
+    let container = gateway_name(&docker, roll.container).await?;
+    let image =
+        docker.container(&container).await?.with_context(|| format!("there is no container named {container}"))?.image;
+    let options = update::UpdateOptions {
+        container: Some(container.clone()),
+        image,
+        health_deadline: std::time::Duration::from_secs(roll.health_deadline),
+        auto_rollback: !roll.no_rollback,
+        allow_downgrade: false,
+        adopt: roll.adopt,
+        state_backup: !roll.no_state_backup,
+        env,
+        unset,
+    };
+    if !roll.apply {
+        let prepared = update::prepare(&docker, &options).await?;
+        print_plan("env", "change the environment", &update::plan_update(&prepared, &options));
+        return Ok(ExitCode::SUCCESS);
+    }
+    update::apply_update(&docker, &options, &mut |line| println!("{line}")).await?;
+    println!();
+    println!(
+        "Recreated {container} with the new environment. nucleoctl rollback returns to the old container and its environment."
+    );
+    Ok(ExitCode::SUCCESS)
+}
+
+async fn secret_command(action: SecretAction) -> anyhow::Result<ExitCode> {
+    let docker = docker::DockerRuntime::connect().await?;
+    match action {
+        SecretAction::List { container, json } => {
+            let entries = secrets::list(&docker, &gateway_name(&docker, container).await?).await?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&entries)?);
+            } else {
+                print!("{}", secrets::render(&entries));
+            }
+        }
+        SecretAction::Set { name, kind, container, apply } => {
+            secrets::check_name(&name)?;
+            let gateway = gateway_name(&docker, container).await?;
+            if !apply {
+                print_plan(
+                    "secret set",
+                    "store it",
+                    &[format!(
+                        "Read {name}'s value from standard input and store it as a {kind} in {gateway}'s secret store, which the gateway uses without a restart"
+                    )],
+                );
+                return Ok(ExitCode::SUCCESS);
+            }
+            secrets::set(&docker, &gateway, &name, &kind, read_value()?.as_bytes()).await?;
+            println!("Stored {name} in {gateway}'s secret store.");
+        }
+        SecretAction::Import { file, kind, container, apply } => {
+            let text = read_text(&file)?;
+            let names = secrets::names_in(&text);
+            if names.is_empty() {
+                anyhow::bail!("{} sets nothing", file.display());
+            }
+            let gateway = gateway_name(&docker, container).await?;
+            if !apply {
+                print_plan(
+                    "secret import",
+                    "import them",
+                    &[format!("Import {} into {gateway}'s secret store", names.join(", "))],
+                );
+                return Ok(ExitCode::SUCCESS);
+            }
+            secrets::import(&docker, &gateway, text.as_bytes(), kind.as_deref()).await?;
+            println!("Imported {} into {gateway}'s secret store.", names.join(", "));
+        }
+        SecretAction::Rm { names, container, apply } => {
+            let gateway = gateway_name(&docker, container).await?;
+            if !apply {
+                print_plan(
+                    "secret rm",
+                    "remove them",
+                    &[format!("Remove {} from {gateway}'s secret store", names.join(", "))],
+                );
+                return Ok(ExitCode::SUCCESS);
+            }
+            secrets::remove(&docker, &gateway, &names).await?;
+            println!("Removed {} from {gateway}'s secret store.", names.join(", "));
+        }
+    }
+    Ok(ExitCode::SUCCESS)
 }
 
 fn print_plan(command: &str, verb: &str, steps: &[String]) {
