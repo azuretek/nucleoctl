@@ -51,6 +51,8 @@ pub struct UpdateOptions {
     pub env: BTreeMap<String, String>,
     /// Environment variables the old container set that the new one leaves out.
     pub unset: Vec<String>,
+    /// The channel the new container is labelled to follow; the old container's label stays when `None`.
+    pub channel: Option<crate::release::Channel>,
 }
 
 /// A name a shell accepts for a variable: a letter or underscore, then letters, digits and underscores.
@@ -381,7 +383,13 @@ async fn swap<R: Runtime>(
     say(&format!("Creating and starting {name} from {}", options.image));
     let change = Recreate {
         image: Some(options.image.clone()),
-        labels: labels(),
+        labels: {
+            let mut labels = labels();
+            if let Some(channel) = options.channel {
+                labels.insert(crate::release::LABEL_CHANNEL.into(), channel.to_string());
+            }
+            labels
+        },
         drop_label_prefixes: vec![COMPOSE_LABELS.into()],
         network_of: None,
         env: options.env.clone(),
@@ -1067,6 +1075,7 @@ mod tests {
             state_backup: true,
             env: BTreeMap::new(),
             unset: vec![],
+            channel: None,
         }
     }
 
@@ -1240,6 +1249,19 @@ mod tests {
         let failing = Engine { probe_fails: true, ..Engine::installed() };
         let err = block_on(probe_model(&failing, "nucleo-gateway", None)).unwrap_err();
         assert_eq!(err, "the default model did not answer (exit 1): No model provider is configured.");
+    }
+
+    #[test]
+    fn an_update_labels_the_gateway_with_its_channel_and_keeps_it_otherwise() {
+        let engine = Engine::installed();
+        let on_dev = UpdateOptions { channel: Some(crate::release::Channel::Dev), ..options(NEW) };
+        block_on(apply_update(&engine, &on_dev, &mut |_| {})).unwrap();
+        let label =
+            |e: &Engine| e.containers.borrow()["nucleo-gateway"].labels.get(crate::release::LABEL_CHANNEL).cloned();
+        assert_eq!(label(&engine).as_deref(), Some("dev"));
+        let rotate = UpdateOptions { env: BTreeMap::from([("A".into(), "b".into())]), ..options(NEW) };
+        block_on(apply_update(&engine, &rotate, &mut |_| {})).unwrap();
+        assert_eq!(label(&engine).as_deref(), Some("dev"), "an update that names no channel keeps the label");
     }
 
     #[test]

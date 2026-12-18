@@ -24,6 +24,8 @@ pub struct Status {
     pub version: Option<String>,
     pub pin: Option<String>,
     pub revision: Option<String>,
+    /// The channel the gateway's updates follow, when nucleoctl labelled it with one.
+    pub channel: Option<String>,
     pub volumes: Vec<VolumeStatus>,
     /// Things that could not be read, said out loud rather than shown as blanks.
     pub warnings: Vec<String>,
@@ -92,6 +94,7 @@ fn build(detail: ContainerDetail, size_of: impl Fn(&str) -> Option<i64>, mut war
         version,
         pin: label(LABEL_PIN),
         revision: label(LABEL_REVISION),
+        channel: detail.labels.get(crate::release::LABEL_CHANNEL).cloned(),
         volumes: detail
             .volumes
             .iter()
@@ -143,6 +146,9 @@ pub fn render(status: &Status) -> String {
         version = format!("{version} ({})", details.join(", "));
     }
     row("Version", version);
+    if let Some(channel) = &status.channel {
+        row("Channel", channel.clone());
+    }
     if status.volumes.is_empty() {
         row("Volume", "none: this gateway keeps no state in a named volume".into());
     }

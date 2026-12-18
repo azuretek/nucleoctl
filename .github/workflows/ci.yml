@@ -124,7 +124,7 @@ jobs:
       - name: install prints a plan and changes nothing
         run: |
           chmod +x "$NUCLEOCTL"
-          "$NUCLEOCTL" install
+          "$NUCLEOCTL" install --channel dev
           test -z "$(docker ps -aq)" || { echo "the plan created a container" >&2; exit 1; }
           test -z "$(docker volume ls -q)" || { echo "the plan created a volume" >&2; exit 1; }
       - name: find the two newest releases
@@ -139,7 +139,8 @@ jobs:
           echo "older $older, newest $newest"
       - name: install --apply, one release behind
         run: |
-          "$NUCLEOCTL" install --version "$OLDER" --apply | tee install.log
+          "$NUCLEOCTL" install --channel dev --version "$OLDER" --apply | tee install.log
+          [ "$("$NUCLEOCTL" status --json | jq -r .channel)" = dev ] || { echo "the install is not labelled with its channel" >&2; exit 1; }
       - name: the install is healthy, holds its token and refuses a second install
         run: |
           # The token is never printed: steps read it into a variable and keep only its SHA-256 across steps. The
@@ -169,8 +170,10 @@ jobs:
           }
           state=$("$NUCLEOCTL" status --json | jq -r '.volumes[0].destination')
           docker exec nucleo-gateway touch "$state/made-before-update"
-          "$NUCLEOCTL" update
+          # No --channel: the update follows the gateway's own, dev, so it takes the newest dev build.
+          "$NUCLEOCTL" update | grep -q '^  1. Follow the dev channel' || { echo "the update did not follow the gateway's channel" >&2; exit 1; }
           "$NUCLEOCTL" update --apply
+          [ "$("$NUCLEOCTL" status --json | jq -r .channel)" = dev ] || { echo "the update lost the channel" >&2; exit 1; }
           healthy_at "$NEWEST"
           [ "$("$NUCLEOCTL" token | tr -d '\n' | sha256sum | cut -d' ' -f1)" = "$TOKEN_SHA256" ] || { echo "the update changed the token" >&2; exit 1; }
           if "$NUCLEOCTL" update --apply; then echo "an update to the running release did not refuse" >&2; exit 1; fi
@@ -328,11 +331,13 @@ jobs:
           copy="$RUNNER_TEMP/self-update/nucleoctl"
           mkdir -p "$(dirname "$copy")" && cp "$NUCLEOCTL" "$copy"
           newest=$(gh release list --repo "$GITHUB_REPOSITORY" --limit 1 --json tagName --jq '.[0].tagName')
-          plan=$("$copy" self-update)
+          plan=$("$copy" self-update --channel dev)
           grep -q "from release ${newest#v} " <<< "$plan" || { echo "$plan" >&2; exit 1; }
           cmp -s "$copy" "$NUCLEOCTL" || { echo "planning changed the binary" >&2; exit 1; }
           if "$copy" self-update --version v0.0.0-none --apply; then echo "updated to a release that does not exist" >&2; exit 1; fi
-          "$copy" self-update --apply
+          if "$copy" self-update 2> err.txt; then echo "stable planned with no stable release" >&2; exit 1; fi
+          grep -q 'no stable release of azuretek/nucleoctl yet' err.txt || { cat err.txt >&2; exit 1; }
+          "$copy" self-update --channel dev --apply
           gh release download "$newest" --repo "$GITHUB_REPOSITORY" -p nucleoctl-x86_64-unknown-linux-musl -D "$RUNNER_TEMP/expected"
           cmp "$copy" "$RUNNER_TEMP/expected/nucleoctl-x86_64-unknown-linux-musl" || { echo "the binary is not the release's" >&2; exit 1; }
           test ! -e "$copy.new" || { echo "the download was left beside the binary" >&2; exit 1; }

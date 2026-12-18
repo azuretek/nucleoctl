@@ -54,9 +54,13 @@ enum Command {
     },
     /// Set up a gateway on this machine's Docker. Prints the plan; changes nothing without --apply.
     Install {
-        /// The Núcleo release to install, such as 0.0.1-dev.137. The newest release when omitted.
+        /// The Núcleo release to install, such as 0.0.1-dev.137. The newest release on the channel when omitted.
         #[arg(long, conflicts_with = "image")]
         version: Option<String>,
+        /// The release channel: stable takes the newest full release, dev the newest build, pre-releases included.
+        /// Stable when omitted. The gateway is labelled with it, and later updates follow it.
+        #[arg(long, value_enum)]
+        channel: Option<release::Channel>,
         /// A full image reference to install instead of a Núcleo release.
         #[arg(long)]
         image: Option<String>,
@@ -79,16 +83,21 @@ enum Command {
     /// Move the install to another release, keeping the old one for rollback. Prints the plan; changes nothing
     /// without --apply.
     Update {
-        /// The Núcleo release to move to, such as 0.0.1-dev.138. The newest release when omitted.
+        /// The Núcleo release to move to, such as 0.0.1-dev.138. The newest release on the channel when omitted.
         #[arg(long, conflicts_with = "image")]
         version: Option<String>,
+        /// The release channel: stable takes the newest full release, dev the newest build, pre-releases included.
+        /// The gateway's own channel when omitted, from its label, or stable. Naming one switches the gateway to it.
+        #[arg(long, value_enum)]
+        channel: Option<release::Channel>,
         /// A full image reference to move to instead of a Núcleo release.
         #[arg(long)]
         image: Option<String>,
         /// Build the Dockerfile in this folder, whose FROM names a Núcleo release, tag the image
-        /// nucleo-gateway:<release>-local from the release it is built on, and move to it. The build happens even
-        /// when only printing the plan; it changes no container.
-        #[arg(long, value_name = "DIR", conflicts_with_all = ["image", "version"])]
+        /// nucleo-gateway:<release>-local from the release it is built on, and move to it. A Dockerfile that declares
+        /// ARG NUCLEO_IMAGE is given the channel's newest release image, or --version's, as that argument. The build
+        /// happens even when only printing the plan; it changes no container.
+        #[arg(long, value_name = "DIR", conflicts_with = "image")]
         build: Option<std::path::PathBuf>,
         /// A build argument for --build, as NAME=value. Repeat it for more.
         #[arg(long = "build-arg", value_name = "NAME=value", requires = "build")]
@@ -161,9 +170,13 @@ enum Command {
     /// Move nucleoctl itself to the newest release, or the one --version names, checked against the release's
     /// SHA256SUMS. Prints the plan; changes nothing without --apply.
     SelfUpdate {
-        /// The nucleoctl release to move to, such as 0.1.0-dev.18. The newest release when omitted.
+        /// The nucleoctl release to move to, such as 0.1.0-dev.18. The newest release on the channel when omitted.
         #[arg(long)]
         version: Option<String>,
+        /// The release channel: stable takes the newest full release, dev the newest build, pre-releases included.
+        /// The channel last used when omitted, or stable. Naming one switches to it.
+        #[arg(long, value_enum)]
+        channel: Option<release::Channel>,
         /// Replace this binary, rather than only printing the plan.
         #[arg(long)]
         apply: bool,
@@ -429,13 +442,14 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             }
             Ok(if status.is_healthy() { ExitCode::SUCCESS } else { ExitCode::from(3) })
         }
-        Command::Install { version, image, listen, port, name, volume, apply } => {
+        Command::Install { version, channel, image, listen, port, name, volume, apply } => {
+            let channel = channel.unwrap_or_default();
             let image = match (image, version) {
                 (Some(image), _) => image,
                 (None, Some(version)) => release::image_for_version(release::DEFAULT_IMAGE_REPO, &version),
-                (None, None) => release::newest_image(release::DEFAULT_RELEASES_REPO)?,
+                (None, None) => release::newest_image(release::DEFAULT_RELEASES_REPO, channel)?,
             };
-            let options = install::Options { image, name, volume, listen, port };
+            let options = install::Options { channel, image, name, volume, listen, port };
             let docker = docker::DockerRuntime::connect().await?;
             install::check(&docker, &options).await?;
             if !apply {
@@ -450,6 +464,7 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
         }
         Command::Update {
             version,
+            channel,
             image,
             build,
             build_args,
@@ -477,18 +492,57 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                 }
             };
             let docker = docker::DockerRuntime::connect().await?;
-            let image = match (build, image, version) {
-                (Some(dir), _, _) => {
-                    let args = build::parse_args(&build_args)?;
+            // The channel an update follows: the one named, else the gateway's own from its label, else stable.
+            let follows = match channel {
+                Some(channel) => channel,
+                None if image.is_some() => release::Channel::default(),
+                None => {
+                    use runtime::Runtime as _;
+                    let name = gateway_name(&docker, container.clone()).await?;
+                    docker
+                        .container(&name)
+                        .await?
+                        .and_then(|c| c.labels.get(release::LABEL_CHANNEL).and_then(|l| release::Channel::parse(l)))
+                        .unwrap_or_default()
+                }
+            };
+            let release_image = |version: &Option<String>| match version {
+                Some(version) => Ok(release::image_for_version(release::DEFAULT_IMAGE_REPO, version)),
+                None => release::newest_image(release::DEFAULT_RELEASES_REPO, follows),
+            };
+            // The newest release the channel chose, when the channel chose one; the plan names it.
+            let mut from_channel = None;
+            let image = match (build, image) {
+                (Some(dir), _) => {
+                    let mut args = build::parse_args(&build_args)?;
+                    if build::declares_arg(&dir, build::NUCLEO_IMAGE_ARG)?
+                        && !args.contains_key(build::NUCLEO_IMAGE_ARG)
+                    {
+                        let base = release_image(&version)?;
+                        if version.is_none() {
+                            from_channel = Some(base.clone());
+                        }
+                        args.insert(build::NUCLEO_IMAGE_ARG.into(), base);
+                    } else if version.is_some() {
+                        anyhow::bail!(
+                            "--version with --build needs a Dockerfile that declares ARG {0}, or --build-arg {0}=...",
+                            build::NUCLEO_IMAGE_ARG
+                        );
+                    }
                     println!("Building {}", dir.display());
                     let tag = build::build(&docker, &dir, &args, &mut |line| println!("  {line}")).await?;
                     println!("Built {tag}");
                     println!();
                     tag
                 }
-                (None, Some(image), _) => image,
-                (None, None, Some(version)) => release::image_for_version(release::DEFAULT_IMAGE_REPO, &version),
-                (None, None, None) => release::newest_image(release::DEFAULT_RELEASES_REPO)?,
+                (None, Some(image)) => image,
+                (None, None) => {
+                    let image = release_image(&version)?;
+                    if version.is_none() {
+                        from_channel = Some(image.clone());
+                    }
+                    image
+                }
             };
             let options = update::UpdateOptions {
                 container,
@@ -500,10 +554,14 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                 state_backup: !no_state_backup,
                 env,
                 unset: vec![],
+                channel: channel.or(from_channel.as_ref().map(|_| follows)),
             };
             if !apply {
                 let prepared = update::prepare(&docker, &options).await?;
                 let mut steps = update::plan_update(&prepared, &options);
+                if let Some(newest) = &from_channel {
+                    steps.insert(0, format!("Follow the {follows} channel, whose newest release is {newest}"));
+                }
                 steps.extend(probe_step(probe_model.as_deref()));
                 print_plan("update", "update", &steps);
                 return Ok(ExitCode::SUCCESS);
@@ -541,8 +599,13 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             probe(&docker, container, probe_model.as_deref()).await;
             Ok(ExitCode::SUCCESS)
         }
-        Command::SelfUpdate { version, apply } => {
-            let plan = self_update::plan(version.as_deref())?;
+        Command::SelfUpdate { version, channel, apply } => {
+            let root = runs::state_root().ok();
+            let follows = channel.or_else(|| root.as_deref().and_then(self_update::saved_channel)).unwrap_or_default();
+            let plan = self_update::plan(version.as_deref(), follows)?;
+            if let (Some(channel), Some(root), true) = (channel, root.as_deref(), apply) {
+                self_update::save_channel(root, channel)?;
+            }
             if plan.to == plan.from {
                 println!("nucleoctl {} is already the release asked for.", plan.from);
                 return Ok(ExitCode::SUCCESS);
@@ -656,6 +719,7 @@ async fn env_command(action: EnvAction) -> anyhow::Result<ExitCode> {
         state_backup: !roll.no_state_backup,
         env,
         unset,
+        channel: None,
     };
     if !roll.apply {
         let prepared = update::prepare(&docker, &options).await?;

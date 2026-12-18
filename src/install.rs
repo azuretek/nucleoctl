@@ -23,6 +23,8 @@ const BATCH_PATH: &str = "/tmp/nucleoctl-config.json";
 const HEALTH_DEADLINE: Duration = Duration::from_secs(300);
 
 pub struct Options {
+    /// The channel the gateway is labelled to follow, so later updates follow it too.
+    pub channel: crate::release::Channel,
     pub image: String,
     pub name: String,
     pub volume: String,
@@ -175,7 +177,11 @@ async fn make<R: Runtime>(
             listen: options.listen.clone(),
             host_port: options.port,
             container_port: CONTAINER_PORT,
-            labels: labels(),
+            labels: {
+                let mut labels = labels();
+                labels.insert(crate::release::LABEL_CHANNEL.into(), options.channel.to_string());
+                labels
+            },
         })
         .await?;
     runtime.start(&options.name).await?;
@@ -391,6 +397,7 @@ mod tests {
 
     fn options() -> Options {
         Options {
+            channel: crate::release::Channel::Dev,
             image: "ghcr.io/example/nucleo-gateway:1.2.3".into(),
             name: DEFAULT_NAME.into(),
             volume: DEFAULT_VOLUME.into(),

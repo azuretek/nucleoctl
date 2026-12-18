@@ -62,9 +62,18 @@ If the new version's health check fails, the container stops, or `--health-deadl
 
 Containers that run in the gateway's network namespace (Docker's `network_mode: container:` or Compose's `network_mode: service:`), such as a socket proxy, lose their network whenever the gateway restarts. `update` and `rollback` recreate them after the gateway is healthy, so they join the container running now.
 
+### Channels
+
+`--channel stable` follows full releases and `--channel dev` the newest builds, pre-releases included. `install` labels the gateway with its channel (stable unless you name one), and a later `update` without `--channel` follows the gateway's own; naming one switches it. `--version` and `--image` still pick one release exactly. `self-update --channel` does the same for nucleoctl itself and remembers the choice. A channel with no release yet refuses rather than guess; today every release is a dev build, so use `--channel dev`.
+
+```
+$ nucleoctl install --channel dev --apply
+$ nucleoctl update --apply          # follows dev
+```
+
 ### Build a local image
 
-An install that adds its own tools to the gateway keeps a Dockerfile whose `FROM` names a Núcleo release. `--build DIR` builds that folder's Dockerfile, tags the image `nucleo-gateway:<release>-local` from the release it is built on, and moves to it; `--build-arg NAME=value` passes build arguments. The build happens even when `update` only prints its plan, and it changes no container. A folder with a `.dockerignore` is refused for now; build that one with `docker build` and pass the image to `--image`.
+An install that adds its own tools to the gateway keeps a Dockerfile whose `FROM` names a Núcleo release. `--build DIR` builds that folder's Dockerfile, tags the image `nucleo-gateway:<release>-local` from the release it is built on, and moves to it; `--build-arg NAME=value` passes build arguments. A Dockerfile that declares `ARG NUCLEO_IMAGE` is given the newest release image on the gateway's channel, or the one `--version` names, so `FROM ${NUCLEO_IMAGE}` follows the channel. The build happens even when `update` only prints its plan, and it changes no container. A folder with a `.dockerignore` is refused for now; build that one with `docker build` and pass the image to `--image`.
 
 ```
 $ nucleoctl update --build ./gateway --apply
