@@ -70,6 +70,16 @@ An install that adds its own tools to the gateway keeps a Dockerfile whose `FROM
 $ nucleoctl update --build ./gateway --apply
 ```
 
+### Check a model answers
+
+A gateway can pass its health check and still fail every turn, for example when a release breaks a provider's sign-in. `--probe-model` on `update` or `rollback` asks the gateway for one model answer once the command has succeeded, from the default model or the `provider/model` it names, and reports which model answered and how long it took. A failed probe is a warning, not a rollback, because providers fail for reasons a release does not cause, such as an exhausted quota; the command still exits `0`, and a detached run's status shows the warning.
+
+```
+$ nucleoctl update --apply --probe-model
+...
+Model probe: the default model answered in 2.3 seconds
+```
+
 ### Adopt a gateway nucleoctl did not make
 
 `update` changes only a gateway `nucleoctl install` made, unless you pass `--adopt`. With it, `update` takes over a gateway something else runs, such as Docker Compose: the new container keeps every setting of the old one, carries nucleoctl's label, and drops the Compose labels, so `nucleoctl` owns it from then on. Stop recreating it with the tool that made it, or the two will undo each other. `rollback` returns the original container exactly as it was.

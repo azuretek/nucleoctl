@@ -29,6 +29,10 @@ pub const IMAGE_VERSION: &str = "org.opencontainers.image.version";
 const SIDECAR_STEADY: Duration = if cfg!(test) { Duration::ZERO } else { Duration::from_secs(5) };
 /// How many of a failed sidecar's last log lines an error shows.
 const SIDECAR_LOG_LINES: usize = 20;
+/// What a model probe asks; a model that answers at all passes.
+const PROBE_PROMPT: &str = "Reply with exactly: pong";
+/// How long a model probe waits for its answer.
+const PROBE_DEADLINE: Duration = Duration::from_secs(120);
 /// The labels Docker Compose puts on its containers. An adopted gateway's new container drops them, so Compose no
 /// longer treats it as its own.
 const COMPOSE_LABELS: &str = "com.docker.compose.";
@@ -452,6 +456,37 @@ async fn sidecar_up<R: Runtime>(runtime: &R, name: &str, deadline: Duration) -> 
     }
 }
 
+/// Asks the gateway for one model turn through its own CLI, and says how it went: which model, and how long it
+/// took or why it failed. A provider can fail for reasons no release causes, such as an exhausted quota, so the
+/// result is for reporting and never fails an update.
+pub async fn probe_model<R: Runtime>(runtime: &R, name: &str, model: Option<&str>) -> Result<String, String> {
+    let mut args = vec!["infer", "model", "run", "--gateway", "--prompt", PROBE_PROMPT, "--json"];
+    if let Some(model) = model {
+        args.extend(["--model", model]);
+    }
+    let which = model.map_or_else(|| "the default model".to_string(), str::to_string);
+    let started = std::time::Instant::now();
+    match tokio::time::timeout(PROBE_DEADLINE, runtime.exec(name, &cli(&args), &[])).await {
+        Err(_) => Err(format!("{which} did not answer within {} seconds", PROBE_DEADLINE.as_secs())),
+        Ok(Err(err)) => Err(format!("asking {which}: {err:#}")),
+        Ok(Ok(run)) if run.code == 0 => {
+            Ok(format!("{which} answered in {:.1} seconds", started.elapsed().as_secs_f64()))
+        }
+        Ok(Ok(run)) => {
+            let said = [run.stderr.as_str(), run.stdout.as_str()]
+                .iter()
+                .flat_map(|s| s.lines())
+                .map(str::trim)
+                .find(|l| !l.is_empty())
+                .unwrap_or("no message")
+                .chars()
+                .take(300)
+                .collect::<String>();
+            Err(format!("{which} did not answer (exit {}): {said}", run.code))
+        }
+    }
+}
+
 /// The gateway takes a request, signed in with its own configured token.
 async fn answers<R: Runtime>(runtime: &R, name: &str) -> anyhow::Result<()> {
     let call = runtime.exec(name, &cli(&["gateway", "call", "health", "--json"]), &[]).await?;
@@ -722,6 +757,8 @@ mod tests {
         pub(crate) store: RefCell<BTreeMap<String, String>>,
         /// Every command run with standard input, and what it was given.
         pub(crate) inputs: RefCell<Vec<(Vec<String>, Vec<u8>)>>,
+        /// A model probe fails, as it does on a gateway with no provider.
+        probe_fails: bool,
         /// The labels of the image a build makes, which it inherits from its FROM.
         built_labels: BTreeMap<String, String>,
         fail_build: bool,
@@ -922,6 +959,14 @@ mod tests {
                     self.store.borrow_mut().remove(name);
                 }
                 return Ok(RunOutput::default());
+            }
+            if command.len() > 4 && command[2..5] == ["infer", "model", "run"] {
+                self.calls.borrow_mut().push(format!("probe {}", command[5..].join(" ")));
+                return Ok(if self.probe_fails {
+                    RunOutput { code: 1, stderr: "\nNo model provider is configured.\n".into(), ..Default::default() }
+                } else {
+                    RunOutput::default()
+                });
             }
             if command[..2] == ["node", "-e"] {
                 let locks = self.locks.borrow();
@@ -1180,6 +1225,21 @@ mod tests {
         assert!(!engine.store.borrow().contains_key("LOG_LEVEL"));
         assert!(block_on(crate::secrets::set(&engine, "nucleo-gateway", "EMPTY_TOKEN", "secret", b"")).is_err());
         assert!(block_on(crate::secrets::set(&engine, "nucleo-gateway", "lower", "secret", b"x")).is_err());
+    }
+
+    #[test]
+    fn a_model_probe_names_the_model_and_reports_a_failure_without_failing() {
+        let engine = Engine::installed();
+        let ok = block_on(probe_model(&engine, "nucleo-gateway", None)).unwrap();
+        assert!(ok.starts_with("the default model answered in"), "{ok}");
+        let ok = block_on(probe_model(&engine, "nucleo-gateway", Some("example/model-1"))).unwrap();
+        assert!(ok.starts_with("example/model-1 answered"), "{ok}");
+        let calls = engine.calls.borrow().clone();
+        assert!(calls[0].contains("--gateway --prompt") && !calls[0].contains("--model"), "{calls:?}");
+        assert!(calls[1].ends_with("--model example/model-1"), "{calls:?}");
+        let failing = Engine { probe_fails: true, ..Engine::installed() };
+        let err = block_on(probe_model(&failing, "nucleo-gateway", None)).unwrap_err();
+        assert_eq!(err, "the default model did not answer (exit 1): No model provider is configured.");
     }
 
     #[test]

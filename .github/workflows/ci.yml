@@ -261,7 +261,10 @@ jobs:
           at "$OLDER"
           [ "$(inside 'printf %s "$EXAMPLE_SECRET"')" = rotated ] || { echo "the new environment was not set" >&2; exit 1; }
           reaches
-          "$NUCLEOCTL" rollback --health-deadline 600 --apply
+          # This gateway has no model provider, so the probe fails, and that is a warning: the rollback still succeeds.
+          out=$("$NUCLEOCTL" rollback --health-deadline 600 --apply --probe-model)
+          echo "$out"
+          grep -q '^Warning: model probe failed: the default model did not answer' <<< "$out" || { echo "the probe did not report its failure" >&2; exit 1; }
           at "$OLDER"
           [ "$(inside 'printf %s "$EXAMPLE_SECRET"')" = carried-over ] || { echo "rollback did not return the old environment" >&2; exit 1; }
           reaches
