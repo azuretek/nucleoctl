@@ -13,6 +13,7 @@ mod runs;
 mod runtime;
 mod secrets;
 mod self_update;
+mod spec;
 mod status;
 mod update;
 
@@ -192,6 +193,17 @@ enum Command {
     Secret {
         #[command(subcommand)]
         action: SecretAction,
+    },
+    /// Print the gateway and the containers in its network as a Docker Compose file, or as Kubernetes manifests.
+    /// Reads only. No environment value is printed: each variable is named, to be supplied as ${NAME} or from a
+    /// Secret.
+    Spec {
+        /// The gateway container's name. Found by its image when there is only one.
+        #[arg(long)]
+        container: Option<String>,
+        /// compose for a Docker Compose file, kubernetes for manifests to apply with kubectl.
+        #[arg(long, value_enum, default_value_t)]
+        format: spec::Format,
     },
     /// Print the gateway's sign-in token.
     Token {
@@ -619,6 +631,19 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
         }
         Command::Env { action } => env_command(action).await,
         Command::Secret { action } => secret_command(action).await,
+        Command::Spec { container, format } => {
+            let docker = docker::DockerRuntime::connect().await?;
+            let name = gateway_name(&docker, container).await?;
+            let (gateway, sidecars) = spec::read(&docker, &name).await?;
+            print!(
+                "{}",
+                match format {
+                    spec::Format::Compose => spec::compose(&gateway, &sidecars)?,
+                    spec::Format::Kubernetes => spec::kubernetes(&gateway, &sidecars)?,
+                }
+            );
+            Ok(ExitCode::SUCCESS)
+        }
         Command::Token { container } => {
             let docker = docker::DockerRuntime::connect().await?;
             println!("{}", install::token(&docker, container.as_deref()).await?);

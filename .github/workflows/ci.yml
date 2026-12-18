@@ -326,6 +326,21 @@ jobs:
           cat "$out"
           if grep -qF -e "$value" -e "$secret" "$out"; then echo "a value was printed" >&2; exit 1; fi
           reaches
+      - name: spec writes the adopted gateway as Compose and Kubernetes, with no value
+        working-directory: ci/adopt
+        env:
+          NUCLEOCTL: ${{ github.workspace }}/nucleoctl-x86_64-unknown-linux-musl
+        run: |
+          "$NUCLEOCTL" spec > "$RUNNER_TEMP/compose.yaml"
+          "$NUCLEOCTL" spec --format kubernetes > "$RUNNER_TEMP/k8s.yaml"
+          cat "$RUNNER_TEMP/compose.yaml" "$RUNNER_TEMP/k8s.yaml"
+          if grep -q carried-over "$RUNNER_TEMP/compose.yaml" "$RUNNER_TEMP/k8s.yaml"; then echo "a value was written" >&2; exit 1; fi
+          grep -q 'EXAMPLE_SECRET: ${EXAMPLE_SECRET}' "$RUNNER_TEMP/compose.yaml" || { echo "the variable is not named" >&2; exit 1; }
+          grep -q 'network_mode: service:gateway' "$RUNNER_TEMP/compose.yaml" || { echo "the sidecar is not in the gateway's network" >&2; exit 1; }
+          docker compose -f "$RUNNER_TEMP/compose.yaml" config -q
+          kind create cluster --name spec --wait 180s
+          kubectl apply --dry-run=server -f "$RUNNER_TEMP/k8s.yaml"
+          kind delete cluster --name spec
       - name: self-update moves a copy of nucleoctl to the newest release, checked against SHA256SUMS
         run: |
           copy="$RUNNER_TEMP/self-update/nucleoctl"

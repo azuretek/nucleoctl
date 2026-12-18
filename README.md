@@ -134,6 +134,15 @@ nucleoctl status --run 20261217T231530Z-1a2b shows how it is going.
 
 `nucleoctl status` shows the last run under the gateway, and `nucleoctl status --run ID` shows one run, exiting `0` when it is done, `1` when it failed and `4` while it is still going.
 
+### Write the setup down
+
+`nucleoctl spec` prints the gateway and every long-running container in its network as a Docker Compose file, and `nucleoctl spec --format kubernetes` as Kubernetes manifests: a claim for each named volume, a Deployment of one replica with the `Recreate` strategy holding the gateway and its sidecars in one pod, and a Service for the published ports. It only reads, and no environment value is ever printed: Compose names each variable as `${NAME}`, and Kubernetes takes each from a Secret whose `kubectl create secret` command the file shows. Settings the format cannot write are named in a comment at the top rather than dropped.
+
+```
+$ nucleoctl spec > compose.yaml
+$ nucleoctl spec --format kubernetes > nucleo.yaml
+```
+
 ### Status
 
 ```
@@ -158,6 +167,7 @@ Exit codes: `0` success, `1` an error (no install found, Docker unreachable), `2
 | `nucleoctl install` | Sets up a home install on Docker and prints the Control UI address |
 | `nucleoctl env` | Names the gateway's environment variables, or sets and unsets them by recreating it, with rollback |
 | `nucleoctl secret` | Lists, sets, imports and removes entries in the gateway's own secret store, without a restart |
+| `nucleoctl spec` | Prints the gateway and its sidecars as a Docker Compose file or Kubernetes manifests, with no value |
 | `nucleoctl token` | Prints the gateway's sign-in token |
 | `nucleoctl self-update` | Moves nucleoctl itself to the newest release, or the one `--version` names, checked against the release's `SHA256SUMS` |
 | `nucleoctl update` | Moves to a new release, keeping the old one, and rolls back on its own if the new one is not healthy |

@@ -385,6 +385,201 @@ impl Runtime for DockerRuntime {
         Ok(collect(code, logs))
     }
 
+    async fn definition(&self, name: &str) -> anyhow::Result<crate::spec::Service> {
+        use crate::spec::{Health, PortEntry, Service, VolumeEntry, VolumeKind};
+        let c = self.docker.inspect_container(name, None).await.with_context(|| format!("inspecting {name}"))?;
+        let config = c.config.unwrap_or_default();
+        let image = self
+            .docker
+            .inspect_image(
+                c.image.as_deref().unwrap_or_default(),
+                None::<bollard::query_parameters::InspectImageOptions>,
+            )
+            .await
+            .with_context(|| format!("inspecting the image of {name}"))?
+            .config
+            .unwrap_or_default();
+        let host = c.host_config.unwrap_or_default();
+        let id = c.id.unwrap_or_default();
+        // What the image supplies is the image's to supply, the way an update treats it.
+        let own = |value: Option<Vec<String>>, image: &Option<Vec<String>>| value.filter(|v| Some(v) != image.as_ref());
+        let inherited = image.env.clone().unwrap_or_default();
+        let environment = config
+            .env
+            .unwrap_or_default()
+            .iter()
+            .filter(|e| !inherited.contains(e))
+            .map(|e| e.split_once('=').map_or(e.as_str(), |(n, _)| n).to_string())
+            .collect();
+        let image_labels = image.labels.clone().unwrap_or_default();
+        let labels = config
+            .labels
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|(k, v)| image_labels.get(k) != Some(v) && !k.starts_with("com.docker.compose."))
+            .collect();
+        let mut volumes = vec![];
+        let mut unexpressed = vec![];
+        for m in c.mounts.unwrap_or_default() {
+            let kind = m.typ.map(|t| t.to_string()).unwrap_or_default();
+            let target = m.destination.unwrap_or_default();
+            let read_only = m.rw == Some(false);
+            match kind.as_str() {
+                "volume" => {
+                    let source = m.name.unwrap_or_default();
+                    // An anonymous volume an image declared is the image's; it is made again from the image.
+                    if source.len() == 64 && source.bytes().all(|b| b.is_ascii_hexdigit()) {
+                        continue;
+                    }
+                    volumes.push(VolumeEntry { kind: VolumeKind::Volume, source, target, read_only });
+                }
+                "bind" => volumes.push(VolumeEntry {
+                    kind: VolumeKind::Bind,
+                    source: m.source.unwrap_or_default(),
+                    target,
+                    read_only,
+                }),
+                "tmpfs" => {
+                    volumes.push(VolumeEntry { kind: VolumeKind::Tmpfs, source: String::new(), target, read_only })
+                }
+                other => unexpressed.push(format!("a {other} mount at {target}")),
+            }
+        }
+        for (path, _) in host.tmpfs.clone().unwrap_or_default() {
+            if !volumes.iter().any(|v| v.target == path) {
+                volumes.push(VolumeEntry {
+                    kind: VolumeKind::Tmpfs,
+                    source: String::new(),
+                    target: path,
+                    read_only: false,
+                });
+            }
+        }
+        let mut ports = vec![];
+        for (key, bindings) in host.port_bindings.clone().unwrap_or_default() {
+            let (target, protocol) = key.split_once('/').unwrap_or((&key, "tcp"));
+            let Ok(target) = target.parse::<u16>() else { continue };
+            for b in bindings.unwrap_or_default() {
+                ports.push(PortEntry {
+                    host_ip: b.host_ip.filter(|ip| !ip.is_empty() && ip != "0.0.0.0" && ip != "::"),
+                    published: b.host_port.and_then(|p| p.parse().ok()),
+                    target,
+                    protocol: protocol.to_string(),
+                });
+            }
+        }
+        ports.sort_by_key(|p| (p.target, p.published));
+        let mode = host.network_mode.clone().unwrap_or_default();
+        let mut networks = BTreeMap::new();
+        let mut network_mode = None;
+        if matches!(mode.as_str(), "host" | "none") {
+            network_mode = Some(mode.clone());
+        } else if !mode.starts_with("container:") {
+            for (net, endpoint) in c.network_settings.and_then(|n| n.networks).unwrap_or_default() {
+                if net == "bridge" && matches!(mode.as_str(), "default" | "bridge" | "") {
+                    continue;
+                }
+                let aliases: Vec<String> = endpoint
+                    .aliases
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|a| !id.starts_with(a.as_str()) && a != name)
+                    .collect();
+                networks.insert(net, aliases);
+            }
+        }
+        let seconds = |ns: Option<i64>| ns.filter(|n| *n > 0).map(|n| n / 1_000_000_000);
+        let healthcheck = config.healthcheck.filter(|h| Some(h) != image.healthcheck.as_ref()).and_then(|h| {
+            let test = h.test.filter(|t| !t.is_empty())?;
+            Some(Health {
+                test,
+                interval_seconds: seconds(h.interval),
+                timeout_seconds: seconds(h.timeout),
+                retries: h.retries.filter(|r| *r > 0),
+                start_period_seconds: seconds(h.start_period),
+            })
+        });
+        let restart = host.restart_policy.clone().and_then(|p| {
+            let name = p.name.map(|n| n.to_string()).unwrap_or_default();
+            match name.as_str() {
+                "" | "no" => None,
+                "on-failure" => Some(match p.maximum_retry_count.filter(|n| *n > 0) {
+                    Some(n) => format!("on-failure:{n}"),
+                    None => "on-failure".into(),
+                }),
+                other => Some(other.to_string()),
+            }
+        });
+        let mut also = |cond: bool, what: &str| {
+            if cond {
+                unexpressed.push(what.to_string());
+            }
+        };
+        also(host.ulimits.as_ref().is_some_and(|v| !v.is_empty()), "ulimits");
+        also(host.sysctls.as_ref().is_some_and(|v| !v.is_empty()), "sysctls");
+        also(host.dns.as_ref().is_some_and(|v| !v.is_empty()), "dns");
+        also(host.dns_search.as_ref().is_some_and(|v| !v.is_empty()), "dns_search");
+        also(host.group_add.as_ref().is_some_and(|v| !v.is_empty()), "group_add");
+        also(host.pid_mode.as_deref().is_some_and(|m| !m.is_empty()), "pid");
+        also(host.userns_mode.as_deref().is_some_and(|m| !m.is_empty()), "userns_mode");
+        also(host.readonly_rootfs == Some(true), "read_only");
+        also(host.pids_limit.is_some_and(|n| n > 0), "pids_limit");
+        also(host.device_requests.as_ref().is_some_and(|v| !v.is_empty()), "device requests (GPUs)");
+        also(host.runtime.as_deref().is_some_and(|r| !r.is_empty() && r != "runc"), "runtime");
+        also(
+            host.log_config.as_ref().is_some_and(|l| {
+                l.typ.as_deref().is_some_and(|t| t != "json-file") || l.config.as_ref().is_some_and(|c| !c.is_empty())
+            }),
+            "logging",
+        );
+        let hostname = config.hostname.filter(|h| !id.starts_with(h.as_str()) && !mode.starts_with("container:"));
+        Ok(Service {
+            name: name.to_string(),
+            image: config.image.unwrap_or_default(),
+            entrypoint: own(config.entrypoint, &image.entrypoint),
+            command: own(config.cmd, &image.cmd),
+            environment,
+            volumes,
+            ports,
+            networks,
+            shares_gateway_network: false,
+            network_mode,
+            healthcheck,
+            restart,
+            labels,
+            hostname,
+            user: config.user.filter(|u| !u.is_empty() && Some(u) != image.user.as_ref()),
+            working_dir: config.working_dir.filter(|w| !w.is_empty() && Some(w) != image.working_dir.as_ref()),
+            stop_signal: config.stop_signal.filter(|s| Some(s) != image.stop_signal.as_ref()),
+            stop_grace_seconds: config.stop_timeout,
+            memory_limit: host.memory.filter(|n| *n > 0),
+            memory_reservation: host.memory_reservation.filter(|n| *n > 0),
+            cpus: host.nano_cpus.filter(|n| *n > 0).map(|n| n as f64 / 1e9),
+            extra_hosts: host.extra_hosts.clone().unwrap_or_default(),
+            cap_add: host.cap_add.clone().unwrap_or_default(),
+            cap_drop: host.cap_drop.clone().unwrap_or_default(),
+            privileged: host.privileged == Some(true),
+            init: host.init,
+            shm_size: host.shm_size.filter(|n| *n > 0 && *n != 64 * 1024 * 1024),
+            devices: host
+                .devices
+                .clone()
+                .unwrap_or_default()
+                .into_iter()
+                .map(|d| {
+                    format!(
+                        "{}:{}:{}",
+                        d.path_on_host.unwrap_or_default(),
+                        d.path_in_container.unwrap_or_default(),
+                        d.cgroup_permissions.unwrap_or_else(|| "rwm".into())
+                    )
+                })
+                .collect(),
+            security_opt: host.security_opt.clone().unwrap_or_default(),
+            unexpressed,
+        })
+    }
+
     async fn env_names(&self, name: &str) -> anyhow::Result<Vec<EnvName>> {
         let container =
             self.docker.inspect_container(name, None).await.with_context(|| format!("inspecting {name}"))?;

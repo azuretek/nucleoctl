@@ -985,6 +985,9 @@ mod tests {
             }
             Ok(RunOutput::default())
         }
+        async fn definition(&self, _: &str) -> anyhow::Result<crate::spec::Service> {
+            unreachable!()
+        }
         async fn exec_input(&self, _: &str, command: &[String], input: &[u8]) -> anyhow::Result<RunOutput> {
             self.inputs.borrow_mut().push((command.to_vec(), input.to_vec()));
             let kind = command.iter().position(|a| a == "--kind").map(|i| command[i + 1].clone());
