@@ -18,7 +18,21 @@ const SUMS: &str = "SHA256SUMS";
 struct Release {
     tag_name: String,
     draft: bool,
+    #[serde(default)]
+    prerelease: bool,
     assets: Vec<Asset>,
+}
+
+use crate::release::Channel;
+
+/// The channel `self-update` last followed, kept in nucleoctl's state folder.
+pub fn saved_channel(root: &Path) -> Option<Channel> {
+    Channel::parse(std::fs::read_to_string(root.join("self-update-channel")).ok()?.trim())
+}
+
+pub fn save_channel(root: &Path, channel: Channel) -> anyhow::Result<()> {
+    std::fs::create_dir_all(root).with_context(|| format!("creating {}", root.display()))?;
+    std::fs::write(root.join("self-update-channel"), format!("{channel}\n")).context("saving the self-update channel")
 }
 
 #[derive(Debug, Deserialize)]
@@ -59,7 +73,7 @@ fn get(url: &str) -> ureq::RequestBuilder<ureq::typestate::WithoutBody> {
 }
 
 fn releases() -> anyhow::Result<Vec<Release>> {
-    let url = format!("https://api.github.com/repos/{REPO}/releases?per_page=20");
+    let url = format!("https://api.github.com/repos/{REPO}/releases?per_page=100");
     get(&url)
         .header("Accept", "application/vnd.github+json")
         .call()
@@ -68,19 +82,25 @@ fn releases() -> anyhow::Result<Vec<Release>> {
 }
 
 /// The release to move to: the one `version` names, with or without its `v`, or the newest published.
-fn choose<'a>(releases: &'a [Release], version: Option<&str>) -> anyhow::Result<&'a Release> {
+fn choose<'a>(releases: &'a [Release], version: Option<&str>, channel: Channel) -> anyhow::Result<&'a Release> {
     let mut published = releases.iter().filter(|r| !r.draft);
     match version {
         Some(v) => {
             let tag = format!("v{}", v.trim_start_matches('v'));
             published.find(|r| r.tag_name == tag).ok_or_else(|| anyhow!("{REPO} has no published release {tag}"))
         }
-        None => published.next().ok_or_else(|| anyhow!("{REPO} has no published release")),
+        None => published.find(|r| channel.takes(r.prerelease)).ok_or_else(|| anyhow!("{}", channel.none_in(REPO))),
     }
 }
 
-fn plan_from(releases: &[Release], version: Option<&str>, asset: &str, path: PathBuf) -> anyhow::Result<Plan> {
-    let release = choose(releases, version)?;
+fn plan_from(
+    releases: &[Release],
+    version: Option<&str>,
+    channel: Channel,
+    asset: &str,
+    path: PathBuf,
+) -> anyhow::Result<Plan> {
+    let release = choose(releases, version, channel)?;
     let url = |name: &str| {
         release
             .assets
@@ -100,10 +120,10 @@ fn plan_from(releases: &[Release], version: Option<&str>, asset: &str, path: Pat
 }
 
 /// Reads the releases and works out what a self-update to `version`, or the newest release, would do.
-pub fn plan(version: Option<&str>) -> anyhow::Result<Plan> {
+pub fn plan(version: Option<&str>, channel: Channel) -> anyhow::Result<Plan> {
     let asset = asset_name(std::env::consts::OS, std::env::consts::ARCH)?;
     let path = std::env::current_exe().context("finding nucleoctl's own path")?;
-    plan_from(&releases()?, version, &asset, path)
+    plan_from(&releases()?, version, channel, &asset, path)
 }
 
 pub fn render(plan: &Plan) -> Vec<String> {
@@ -187,6 +207,7 @@ mod tests {
         Release {
             tag_name: tag.into(),
             draft,
+            prerelease: true,
             assets: assets
                 .iter()
                 .map(|n| Asset { name: n.to_string(), browser_download_url: format!("https://example.test/{tag}/{n}") })
@@ -213,14 +234,33 @@ mod tests {
             release("v0.1.0-dev.19", false, &[asset, SUMS]),
             release("v0.1.0-dev.18", false, &[asset]),
         ];
-        let plan = plan_from(&releases, None, asset, "/bin/nucleoctl".into()).unwrap();
+        let plan = plan_from(&releases, None, Channel::Dev, asset, "/bin/nucleoctl".into()).unwrap();
         assert_eq!(plan.to, "0.1.0-dev.19", "a draft is not published");
         assert_eq!(plan.binary_url, format!("https://example.test/v0.1.0-dev.19/{asset}"));
         assert_eq!(plan.sums_url, "https://example.test/v0.1.0-dev.19/SHA256SUMS");
-        assert_eq!(plan_from(&releases, Some("0.1.0-dev.19"), asset, "/x".into()).unwrap().to, "0.1.0-dev.19");
-        let err = plan_from(&releases, Some("v0.1.0-dev.18"), asset, "/x".into()).unwrap_err().to_string();
+        assert_eq!(
+            plan_from(&releases, Some("0.1.0-dev.19"), Channel::Dev, asset, "/x".into()).unwrap().to,
+            "0.1.0-dev.19"
+        );
+        let err =
+            plan_from(&releases, Some("v0.1.0-dev.18"), Channel::Dev, asset, "/x".into()).unwrap_err().to_string();
         assert!(err.contains("has no SHA256SUMS"), "{err}");
-        assert!(plan_from(&releases, Some("v9"), asset, "/x".into()).is_err());
+        assert!(plan_from(&releases, Some("v9"), Channel::Dev, asset, "/x".into()).is_err());
+    }
+
+    #[test]
+    fn stable_refuses_while_every_release_is_a_pre_release_and_the_channel_is_kept() {
+        let asset = "nucleoctl-x86_64-unknown-linux-musl";
+        let releases = [release("v0.1.0-dev.19", false, &[asset, SUMS])];
+        let err = plan_from(&releases, None, Channel::Stable, asset, "/x".into()).unwrap_err().to_string();
+        assert_eq!(err, "no stable release of azuretek/nucleoctl yet; pass --channel dev for the newest dev build");
+        assert_eq!(plan_from(&releases, None, Channel::Dev, asset, "/x".into()).unwrap().to, "0.1.0-dev.19");
+        let dir = std::env::temp_dir().join(format!("nucleoctl-channel-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(saved_channel(&dir), None);
+        save_channel(&dir, Channel::Dev).unwrap();
+        assert_eq!(saved_channel(&dir), Some(Channel::Dev));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

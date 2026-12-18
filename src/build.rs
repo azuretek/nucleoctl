@@ -14,6 +14,19 @@ use crate::update::IMAGE_VERSION;
 
 /// The repository a locally built gateway image is tagged into.
 pub const LOCAL_REPO: &str = "nucleo-gateway";
+/// The build argument a Dockerfile declares to be given the release image it builds on.
+pub const NUCLEO_IMAGE_ARG: &str = "NUCLEO_IMAGE";
+
+/// Whether `dir`'s Dockerfile declares `ARG name`, with or without a default.
+pub fn declares_arg(dir: &Path, name: &str) -> anyhow::Result<bool> {
+    let path = dir.join("Dockerfile");
+    let text = std::fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
+    Ok(text.lines().any(|line| {
+        let mut words = line.split_whitespace();
+        words.next().is_some_and(|w| w.eq_ignore_ascii_case("ARG"))
+            && words.next().is_some_and(|arg| arg.split('=').next() == Some(name))
+    }))
+}
 
 /// Reads `NAME=value` build arguments. The value may be empty or contain `=`; the name may not be empty.
 pub fn parse_args(args: &[String]) -> anyhow::Result<BTreeMap<String, String>> {
@@ -121,6 +134,16 @@ mod tests {
             .collect();
         names.sort();
         assert_eq!(names, ["Dockerfile", "tools", "tools/list.txt"]);
+    }
+
+    #[test]
+    fn finds_an_arg_the_dockerfile_declares() {
+        let folder = Folder::new("declares");
+        std::fs::write(folder.0.join("Dockerfile"), "# NUCLEO_IMAGE in a comment\nARG NUCLEO_IMAGE=ghcr.io/example/nucleo-gateway:1\narg OTHER\nFROM ${NUCLEO_IMAGE}\n").unwrap();
+        assert!(declares_arg(&folder.0, "NUCLEO_IMAGE").unwrap());
+        assert!(declares_arg(&folder.0, "OTHER").unwrap());
+        assert!(!declares_arg(&folder.0, "NUCLEO").unwrap());
+        assert!(!declares_arg(&folder.0, "BASE").unwrap());
     }
 
     #[test]
