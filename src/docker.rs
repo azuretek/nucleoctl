@@ -53,14 +53,15 @@ impl Runtime for DockerRuntime {
     async fn gateway_containers(&self) -> anyhow::Result<Vec<Container>> {
         let options = ListContainersOptionsBuilder::new().all(true).build();
         let containers = self.docker.list_containers(Some(options)).await?;
-        Ok(containers
-            .into_iter()
-            .filter_map(|c| {
-                let image = c.image?;
-                let name = c.names?.into_iter().next()?.trim_start_matches('/').to_string();
-                is_gateway_image(&image).then_some(Container { name, image })
-            })
-            .collect())
+        let mut gateways = vec![];
+        for c in containers {
+            let (Some(image), Some(name)) = (c.image, c.names.and_then(|n| n.into_iter().next())) else { continue };
+            let name = name.trim_start_matches('/').to_string();
+            if is_gateway_image(&image) && !self.one_off(&name).await? {
+                gateways.push(Container { name, image });
+            }
+        }
+        Ok(gateways)
     }
 
     async fn container(&self, name: &str) -> anyhow::Result<Option<ContainerDetail>> {
@@ -536,14 +537,32 @@ impl Runtime for DockerRuntime {
         };
         let options = ListContainersOptionsBuilder::new().all(true).build();
         let containers = self.docker.list_containers(Some(options)).await?;
-        Ok(containers
-            .into_iter()
-            .filter(|c| {
-                let mode = c.host_config.as_ref().and_then(|h| h.network_mode.as_deref()).unwrap_or_default();
-                mode == format!("container:{id}") || mode == format!("container:{name}")
-            })
-            .filter_map(|c| Some(c.names?.into_iter().next()?.trim_start_matches('/').to_string()))
-            .collect())
+        let mut sharing = vec![];
+        for c in containers {
+            let mode = c.host_config.as_ref().and_then(|h| h.network_mode.as_deref()).unwrap_or_default();
+            if mode != format!("container:{id}") && mode != format!("container:{name}") {
+                continue;
+            }
+            let Some(sharer) = c.names.and_then(|n| n.into_iter().next()) else { continue };
+            let sharer = sharer.trim_start_matches('/').to_string();
+            if !self.one_off(&sharer).await? {
+                sharing.push(sharer);
+            }
+        }
+        Ok(sharing)
+    }
+}
+
+impl DockerRuntime {
+    /// A container started to run once and be removed (`docker run --rm`), such as a command run with the gateway's
+    /// image or in its network. It is neither a second gateway nor a sidecar to recreate: recreating it would run its
+    /// command again, and it goes away by itself. One that vanished while being looked at counts as one-off.
+    async fn one_off(&self, name: &str) -> anyhow::Result<bool> {
+        match self.docker.inspect_container(name, None).await {
+            Ok(inspect) => Ok(inspect.host_config.and_then(|h| h.auto_remove).unwrap_or(false)),
+            Err(bollard::errors::Error::DockerResponseServerError { status_code: 404, .. }) => Ok(true),
+            Err(err) => Err(err).with_context(|| format!("inspecting container {name}")),
+        }
     }
 }
 
