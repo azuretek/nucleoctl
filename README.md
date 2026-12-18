@@ -88,6 +88,17 @@ $ nucleoctl update --image nucleo-gateway:0.0.1-dev.140-local --adopt --no-state
 $ printf 'API_KEY=%s\n' "$NEW_KEY" | nucleoctl update --image nucleo-gateway:0.0.1-dev.140-local --env-file - --apply
 ```
 
+### Environment and secrets
+
+`nucleoctl env list` names the gateway's environment variables and never shows a value. `nucleoctl env set NAME --apply` reads the value from standard input, `env set --from FILE` sets every `NAME=value` line of a file (or of standard input with `-`), and `env unset NAME...` removes variables the container sets. Each recreates the gateway on its own image the way `update` does, with the same rollback, `--detach` and state flags.
+
+A value in the container's environment can be read by anyone who can run `docker inspect`. For credentials, use the gateway's own secret store instead: a value there is write-only, and the gateway uses it without a restart. `nucleoctl secret set NAME --apply` reads the value from standard input, `secret import FILE|-` imports dotenv lines, `secret list` names the entries and their kinds, and `secret rm NAME...` removes them. Values reach the store on standard input, never in a command line, and nucleoctl never prints one.
+
+```
+$ op read 'op://Vault/OpenAI/credential' | nucleoctl secret set OPENAI_API_KEY --apply
+$ printf 'debug\n' | nucleoctl env set LOG_LEVEL --apply
+```
+
 ### Run it detached
 
 An update restarts the gateway, so an assistant running in that gateway that starts one is stopped by it. `--detach` (with `--apply`, on `update` or `rollback`) starts the work in a process of its own that outlives the caller and returns once it is running; standard input, such as an `--env-file -`, is handed to it. On Linux as root with systemd, the run gets a systemd scope of its own, so stopping the service that started it does not stop the run.
@@ -126,6 +137,8 @@ Exit codes: `0` success, `1` an error (no install found, Docker unreachable), `2
 |---|---|
 | `nucleoctl status` | Shows the running gateway: container state, image and digest, Núcleo version, health, and the state volume |
 | `nucleoctl install` | Sets up a home install on Docker and prints the Control UI address |
+| `nucleoctl env` | Names the gateway's environment variables, or sets and unsets them by recreating it, with rollback |
+| `nucleoctl secret` | Lists, sets, imports and removes entries in the gateway's own secret store, without a restart |
 | `nucleoctl token` | Prints the gateway's sign-in token |
 | `nucleoctl self-update` | Moves nucleoctl itself to the newest release, or the one `--version` names, checked against the release's `SHA256SUMS` |
 | `nucleoctl update` | Moves to a new release, keeping the old one, and rolls back on its own if the new one is not healthy |

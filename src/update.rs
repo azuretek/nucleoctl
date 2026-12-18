@@ -45,6 +45,14 @@ pub struct UpdateOptions {
     pub state_backup: bool,
     /// Environment variables to set in the new container. Only their names are ever shown.
     pub env: BTreeMap<String, String>,
+    /// Environment variables the old container set that the new one leaves out.
+    pub unset: Vec<String>,
+}
+
+/// A name a shell accepts for a variable: a letter or underscore, then letters, digits and underscores.
+pub fn is_env_name(name: &str) -> bool {
+    name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
 /// Reads an environment file's `NAME=value` lines. Blank lines and lines starting with `#` are skipped, and a value
@@ -58,9 +66,7 @@ pub fn parse_env(text: &str) -> anyhow::Result<BTreeMap<String, String>> {
         let Some((name, value)) = line.split_once('=') else {
             bail!("line {number} of the environment file is not NAME=value");
         };
-        let named = name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
-            && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
-        if !named {
+        if !is_env_name(name) {
             bail!("line {number} of the environment file does not start with a variable name");
         }
         if env.insert(name.to_string(), value.to_string()).is_some() {
@@ -199,7 +205,17 @@ pub async fn prepare<R: Runtime>(runtime: &R, options: &UpdateOptions) -> anyhow
     let local = image.as_ref().is_some_and(|i| !i.from_registry);
     // An image already here says its own version; otherwise its tag does until it is pulled.
     let target = image.and_then(|i| i.labels.get(IMAGE_VERSION).cloned()).or_else(|| version_of_image(&options.image));
-    if (detail.image == options.image || (current.is_some() && current == target)) && options.env.is_empty() {
+    for name in &options.unset {
+        match runtime.env_names(&detail.name).await?.iter().find(|e| &e.name == name) {
+            None => bail!("{} has no environment variable {name} to unset", detail.name),
+            Some(e) if e.from_image => bail!("{name} comes from {}'s image, so it cannot be unset", detail.name),
+            Some(_) => {}
+        }
+    }
+    if (detail.image == options.image || (current.is_some() && current == target))
+        && options.env.is_empty()
+        && options.unset.is_empty()
+    {
         bail!("{} already runs {}; pass --env-file to recreate it with a new environment", detail.name, options.image);
     }
     if let (Some(from), Some(to)) = (current.as_deref().and_then(order), target.as_deref().and_then(order))
@@ -260,6 +276,9 @@ pub fn plan_update(prepared: &Prepared, options: &UpdateOptions) -> Vec<String> 
     if !options.env.is_empty() {
         let names: Vec<&str> = options.env.keys().map(String::as_str).collect();
         create.push_str(&format!(", setting {} from the environment file", names.join(", ")));
+    }
+    if !options.unset.is_empty() {
+        create.push_str(&format!(", leaving out {}", options.unset.join(", ")));
     }
     if !is_managed(&prepared.detail) {
         create.push_str("; it is labelled as nucleoctl's, without the Docker Compose labels of the old one");
@@ -362,6 +381,7 @@ async fn swap<R: Runtime>(
         drop_label_prefixes: vec![COMPOSE_LABELS.into()],
         network_of: None,
         env: options.env.clone(),
+        unset: options.unset.clone(),
     };
     runtime.recreate(&previous(name), name, &change).await?;
     runtime.start(name).await?;
@@ -698,6 +718,10 @@ mod tests {
         interrupt_after: std::cell::Cell<Option<&'static str>>,
         /// What the gateway's lock listing prints; no lock files when empty.
         locks: RefCell<String>,
+        /// The gateway's secret store: each name and its kind.
+        pub(crate) store: RefCell<BTreeMap<String, String>>,
+        /// Every command run with standard input, and what it was given.
+        pub(crate) inputs: RefCell<Vec<(Vec<String>, Vec<u8>)>>,
         /// The labels of the image a build makes, which it inherits from its FROM.
         built_labels: BTreeMap<String, String>,
         fail_build: bool,
@@ -884,6 +908,21 @@ mod tests {
         }
         async fn exec(&self, _: &str, command: &[String], _: &[String]) -> anyhow::Result<RunOutput> {
             assert!(!command.contains(&"--token".to_string()), "the gateway signs in with its own config");
+            if command.len() > 4 && command[2..5] == ["secrets", "store", "list"] {
+                let entries: Vec<String> = self
+                    .store
+                    .borrow()
+                    .iter()
+                    .map(|(name, kind)| format!(r#"{{"name":"{name}","kind":"{kind}","allowedHosts":[]}}"#))
+                    .collect();
+                return Ok(RunOutput { stdout: format!("[{}]", entries.join(",")), ..Default::default() });
+            }
+            if command.len() > 4 && command[2..5] == ["secrets", "store", "rm"] {
+                for name in command[5..].iter().filter(|a| !a.starts_with("--")) {
+                    self.store.borrow_mut().remove(name);
+                }
+                return Ok(RunOutput::default());
+            }
             if command[..2] == ["node", "-e"] {
                 let locks = self.locks.borrow();
                 return Ok(RunOutput {
@@ -892,6 +931,32 @@ mod tests {
                 });
             }
             Ok(RunOutput::default())
+        }
+        async fn exec_input(&self, _: &str, command: &[String], input: &[u8]) -> anyhow::Result<RunOutput> {
+            self.inputs.borrow_mut().push((command.to_vec(), input.to_vec()));
+            let kind = command.iter().position(|a| a == "--kind").map(|i| command[i + 1].clone());
+            match &command[2..5] {
+                [a, b, c] if a == "secrets" && b == "store" && c == "set" => {
+                    self.store.borrow_mut().insert(command[5].clone(), kind.unwrap_or_else(|| "secret".into()));
+                }
+                [a, b, c] if a == "secrets" && b == "store" && c == "import" => {
+                    for line in String::from_utf8_lossy(input).lines() {
+                        if let Some((name, _)) = line.split_once('=') {
+                            self.store.borrow_mut().insert(name.into(), kind.clone().unwrap_or_else(|| "env".into()));
+                        }
+                    }
+                }
+                _ => {}
+            }
+            Ok(RunOutput::default())
+        }
+        async fn env_names(&self, name: &str) -> anyhow::Result<Vec<crate::runtime::EnvName>> {
+            let containers = self.containers.borrow();
+            let mut names = vec![crate::runtime::EnvName { name: "NUCLEO_VERSION".into(), from_image: true }];
+            names.extend(containers[name].settings.iter().filter_map(|s| s.strip_prefix("env ")).map(|e| {
+                crate::runtime::EnvName { name: e.split_once('=').map_or(e, |(n, _)| n).into(), from_image: false }
+            }));
+            Ok(names)
         }
         async fn read_file(&self, _: &str, _: &str) -> anyhow::Result<Vec<u8>> {
             unreachable!()
@@ -915,6 +980,9 @@ mod tests {
             labels.extend(change.labels.clone());
             let image = change.image.clone().unwrap_or(old.image);
             let mut settings = old.settings.clone();
+            settings.retain(|s| {
+                !change.unset.iter().any(|n| *s == format!("env {n}") || s.starts_with(&format!("env {n}=")))
+            });
             settings.extend(change.env.iter().map(|(name, value)| format!("env {name}={value}")));
             let new = C {
                 image: image.clone(),
@@ -953,6 +1021,7 @@ mod tests {
             adopt: false,
             state_backup: true,
             env: BTreeMap::new(),
+            unset: vec![],
         }
     }
 
@@ -1070,6 +1139,47 @@ mod tests {
         let containers = engine.containers.borrow();
         assert!(containers["nucleo-gateway"].running && containers["nucleo-gateway"].image == OLD);
         assert!(containers["socket-proxy"].running, "back with the old gateway, the sidecar runs again");
+    }
+
+    #[test]
+    fn unsets_a_variable_the_container_sets_and_rolls_it_back() {
+        let engine = Engine::installed();
+        engine.containers.borrow_mut().get_mut("nucleo-gateway").unwrap().settings =
+            vec!["env API_KEY=kept".into(), "env LOG_LEVEL=debug".into()];
+        let unset = UpdateOptions { unset: vec!["LOG_LEVEL".into()], ..options(OLD) };
+        let plan = plan_update(&block_on(prepare(&engine, &unset)).unwrap(), &unset).join("\n");
+        assert!(plan.contains("leaving out LOG_LEVEL") && !plan.contains("debug"), "{plan}");
+        block_on(apply_update(&engine, &unset, &mut |_| {})).unwrap();
+        assert_eq!(engine.containers.borrow()["nucleo-gateway"].settings, ["env API_KEY=kept"]);
+        let plan = block_on(prepare_rollback(&engine, None)).unwrap();
+        block_on(apply_rollback(&engine, &plan, Duration::from_secs(5), &mut |_| {})).unwrap();
+        assert!(engine.containers.borrow()["nucleo-gateway"].settings.contains(&"env LOG_LEVEL=debug".into()));
+
+        let missing = UpdateOptions { unset: vec!["NOT_SET".into()], ..options(OLD) };
+        assert!(
+            block_on(prepare(&engine, &missing)).err().unwrap().to_string().contains("no environment variable NOT_SET")
+        );
+        let inherited = UpdateOptions { unset: vec!["NUCLEO_VERSION".into()], ..options(OLD) };
+        assert!(block_on(prepare(&engine, &inherited)).err().unwrap().to_string().contains("comes from"));
+    }
+
+    #[test]
+    fn secret_values_reach_the_store_only_on_standard_input() {
+        let engine = Engine::installed();
+        block_on(crate::secrets::set(&engine, "nucleo-gateway", "OPENAI_API_KEY", "secret", b"hunter2")).unwrap();
+        block_on(crate::secrets::import(&engine, "nucleo-gateway", b"LOG_LEVEL=debug\nSERVICE_TOKEN=hunter3\n", None))
+            .unwrap();
+        for (command, _) in engine.inputs.borrow().iter() {
+            assert!(!command.iter().any(|a| a.contains("hunter")), "a value in the arguments: {command:?}");
+        }
+        assert_eq!(engine.inputs.borrow()[0].1, b"hunter2");
+        let names: Vec<String> =
+            block_on(crate::secrets::list(&engine, "nucleo-gateway")).unwrap().into_iter().map(|e| e.name).collect();
+        assert_eq!(names, ["LOG_LEVEL", "OPENAI_API_KEY", "SERVICE_TOKEN"]);
+        block_on(crate::secrets::remove(&engine, "nucleo-gateway", &["LOG_LEVEL".into()])).unwrap();
+        assert!(!engine.store.borrow().contains_key("LOG_LEVEL"));
+        assert!(block_on(crate::secrets::set(&engine, "nucleo-gateway", "EMPTY_TOKEN", "secret", b"")).is_err());
+        assert!(block_on(crate::secrets::set(&engine, "nucleo-gateway", "lower", "secret", b"x")).is_err());
     }
 
     #[test]
