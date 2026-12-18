@@ -8,6 +8,7 @@ mod docker;
 mod install;
 mod release;
 mod runtime;
+mod self_update;
 mod status;
 mod update;
 
@@ -24,7 +25,7 @@ const KUBECTL_PLUGIN_NAME: &str = "kubectl-nucleo";
 #[derive(Parser)]
 #[command(
     name = "nucleoctl",
-    version,
+    version = self_update::VERSION,
     about = "Run Núcleo at home: install and status, and soon update, rollback and backup"
 )]
 struct Cli {
@@ -114,6 +115,16 @@ enum Command {
         #[arg(long, default_value_t = update::DEFAULT_HEALTH_DEADLINE_SECS)]
         health_deadline: u64,
         /// Make the rollback, rather than only printing the plan.
+        #[arg(long)]
+        apply: bool,
+    },
+    /// Move nucleoctl itself to the newest release, or the one --version names, checked against the release's
+    /// SHA256SUMS. Prints the plan; changes nothing without --apply.
+    SelfUpdate {
+        /// The nucleoctl release to move to, such as 0.1.0-dev.18. The newest release when omitted.
+        #[arg(long)]
+        version: Option<String>,
+        /// Replace this binary, rather than only printing the plan.
         #[arg(long)]
         apply: bool,
     },
@@ -256,6 +267,19 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             update::apply_rollback(&docker, &plan, deadline, &mut |line| println!("{line}")).await?;
             println!();
             println!("Rolled back.");
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::SelfUpdate { version, apply } => {
+            let plan = self_update::plan(version.as_deref())?;
+            if plan.to == plan.from {
+                println!("nucleoctl {} is already the release asked for.", plan.from);
+                return Ok(ExitCode::SUCCESS);
+            }
+            if !apply {
+                print_plan("self-update", "update nucleoctl", &self_update::render(&plan));
+                return Ok(ExitCode::SUCCESS);
+            }
+            self_update::apply(&plan, &mut |line| println!("{line}"))?;
             Ok(ExitCode::SUCCESS)
         }
         Command::Token { container } => {

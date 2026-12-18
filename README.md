@@ -103,6 +103,7 @@ Exit codes: `0` success, `1` an error (no install found, Docker unreachable), `2
 | `nucleoctl status` | Shows the running gateway: container state, image and digest, Núcleo version, health, and the state volume |
 | `nucleoctl install` | Sets up a home install on Docker and prints the Control UI address |
 | `nucleoctl token` | Prints the gateway's sign-in token |
+| `nucleoctl self-update` | Moves nucleoctl itself to the newest release, or the one `--version` names, checked against the release's `SHA256SUMS` |
 | `nucleoctl update` | Moves to a new release, keeping the old one, and rolls back on its own if the new one is not healthy |
 | `nucleoctl rollback` | Returns to the release and state from before the last update |
 | `nucleoctl backup` / `restore` | Writes and restores a consistent copy of the gateway's state |
