@@ -130,6 +130,8 @@ pub trait Runtime {
     async fn container(&self, name: &str) -> anyhow::Result<Option<ContainerDetail>>;
     /// The size in bytes of each named volume the runtime can measure.
     async fn volume_sizes(&self) -> anyhow::Result<BTreeMap<String, i64>>;
+    /// The last `lines` lines a container logged, standard output and error together.
+    async fn logs_tail(&self, name: &str, lines: usize) -> anyhow::Result<String>;
     /// Pulls an image, reporting progress lines as they arrive.
     async fn pull(&self, image: &str, progress: &mut dyn FnMut(&str)) -> anyhow::Result<()>;
     /// Builds an image from a tar of a build context holding a Dockerfile, reporting each build step, and returns

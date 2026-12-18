@@ -307,6 +307,9 @@ mod tests {
         async fn volume_sizes(&self) -> anyhow::Result<BTreeMap<String, i64>> {
             Ok(BTreeMap::new())
         }
+        async fn logs_tail(&self, _: &str, _: usize) -> anyhow::Result<String> {
+            unreachable!()
+        }
         async fn pull(&self, image: &str, progress: &mut dyn FnMut(&str)) -> anyhow::Result<()> {
             self.calls.borrow_mut().push(format!("pull {image}"));
             progress("Pull complete");

@@ -206,6 +206,7 @@ jobs:
           done
           inside() { docker exec nucleo-gateway sh -c "$1"; }
           reaches() {
+            [ "$(docker inspect -f '{{.State.Running}} {{.RestartCount}}' socket-proxy)" = "true 0" ] || { echo "the sidecar is not running" >&2; exit 1; }
             docker exec socket-proxy wget -qO /dev/null http://127.0.0.1:18789/ || { echo "the proxy cannot reach the gateway" >&2; exit 1; }
             docker run --rm --network adopt_internal busybox:1.37 wget -qO /dev/null http://gateway:18789/ || { echo "the network alias does not reach the gateway" >&2; exit 1; }
           }
@@ -227,7 +228,8 @@ jobs:
           sudo rm "$lockdir/gateway.legacy.lock"
           if "$NUCLEOCTL" update --image "$local_image"; then echo "updated a gateway it did not make without --adopt" >&2; exit 1; fi
           if "$NUCLEOCTL" update --image "$local_image" --adopt; then echo "promised a copy of a state folder it cannot take" >&2; exit 1; fi
-          "$NUCLEOCTL" update --image "$local_image" --adopt --no-state-backup
+          plan=$("$NUCLEOCTL" update --image "$local_image" --adopt --no-state-backup)
+          grep -q 'Recreate socket-proxy, .*and check it stays running' <<< "$plan" || { echo "the plan does not check the sidecar" >&2; exit 1; }
           "$NUCLEOCTL" update --build . --build-arg BASE="$base" --adopt --no-state-backup --health-deadline 600 --apply
           at "$NEWEST"
           [ "$(inside 'printf %s "$NUCLEO_VERSION"')" = "$NEWEST" ] || { echo "the old image's environment carried over" >&2; exit 1; }

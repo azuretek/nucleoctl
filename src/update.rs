@@ -25,6 +25,10 @@ const FROM: &str = "/nucleoctl/from";
 const TO: &str = "/nucleoctl/to";
 /// The release label every Núcleo image carries.
 pub const IMAGE_VERSION: &str = "org.opencontainers.image.version";
+/// How long a recreated sidecar must keep running after it started, so one that exits straight away is caught.
+const SIDECAR_STEADY: Duration = if cfg!(test) { Duration::ZERO } else { Duration::from_secs(5) };
+/// How many of a failed sidecar's last log lines an error shows.
+const SIDECAR_LOG_LINES: usize = 20;
 /// The labels Docker Compose puts on its containers. An adopted gateway's new container drops them, so Compose no
 /// longer treats it as its own.
 const COMPOSE_LABELS: &str = "com.docker.compose.";
@@ -267,10 +271,11 @@ pub fn plan_update(prepared: &Prepared, options: &UpdateOptions) -> Vec<String> 
     ));
     if !prepared.sharing.is_empty() {
         steps.push(format!(
-            "Recreate {}, which {} in {name}'s network, so {} the new container",
+            "Recreate {}, which {} in {name}'s network, so {} the new container, and check {} running",
             prepared.sharing.join(", "),
             if prepared.sharing.len() == 1 { "runs" } else { "run" },
-            if prepared.sharing.len() == 1 { "it joins" } else { "they join" }
+            if prepared.sharing.len() == 1 { "it joins" } else { "they join" },
+            if prepared.sharing.len() == 1 { "it stays" } else { "they stay" }
         ));
     }
     steps.push(if options.auto_rollback {
@@ -368,14 +373,16 @@ async fn swap<R: Runtime>(
         bail!("{name} is healthy but reports version {}", version.map(String::as_str).unwrap_or("none"));
     }
     answers(runtime, name).await?;
-    rejoin(runtime, &prepared.sharing, name, say).await
+    rejoin(runtime, &prepared.sharing, name, options.health_deadline, say).await
 }
 
-/// Recreates each container that ran in a gateway's network namespace so it joins the one running now.
+/// Recreates each container that ran in a gateway's network namespace so it joins the one running now, then checks
+/// each comes up and stays up: a sidecar that exits leaves the gateway healthy and its tools broken.
 async fn rejoin<R: Runtime>(
     runtime: &R,
     sharing: &[String],
     gateway: &str,
+    deadline: Duration,
     say: &mut dyn FnMut(&str),
 ) -> anyhow::Result<()> {
     for container in sharing {
@@ -397,7 +404,32 @@ async fn rejoin<R: Runtime>(
             runtime.remove_container(&kept).await?;
         }
     }
+    for container in sharing {
+        say(&format!("Checking that {container} stays running"));
+        sidecar_up(runtime, container, deadline).await?;
+    }
     Ok(())
+}
+
+/// A sidecar is up when it is running, and healthy when it has a health check, and still running a moment later.
+/// A failure names it and shows its last log lines.
+async fn sidecar_up<R: Runtime>(runtime: &R, name: &str, deadline: Duration) -> anyhow::Result<()> {
+    let up = async {
+        wait_healthy(runtime, name, deadline).await?;
+        tokio::time::sleep(SIDECAR_STEADY).await;
+        match runtime.container(name).await? {
+            Some(c) if c.state == "running" => Ok(()),
+            Some(c) => bail!("{name} stopped ({}) after it started", c.state),
+            None => bail!("{name} disappeared"),
+        }
+    }
+    .await;
+    let Err(err) = up else { return Ok(()) };
+    let logs = runtime.logs_tail(name, SIDECAR_LOG_LINES).await.unwrap_or_default();
+    match logs.trim() {
+        "" => Err(err),
+        logs => Err(anyhow!("{err:#}; its last log lines:\n{logs}")),
+    }
 }
 
 /// The gateway takes a request, signed in with its own configured token.
@@ -550,7 +582,7 @@ async fn restore<R: Runtime>(
         }
         wait_healthy(runtime, name, deadline).await?;
         answers(runtime, name).await?;
-        return rejoin(runtime, &sharing, name, say).await;
+        return rejoin(runtime, &sharing, name, deadline, say).await;
     };
     for container in &sharing {
         if runtime.container(container).await?.is_some_and(|c| c.state == "running") {
@@ -619,7 +651,7 @@ async fn start_kept<R: Runtime>(
     runtime.start(name).await?;
     wait_healthy(runtime, name, deadline).await?;
     answers(runtime, name).await?;
-    rejoin(runtime, sharing, name, say).await
+    rejoin(runtime, sharing, name, deadline, say).await
 }
 
 #[cfg(test)]
@@ -669,6 +701,8 @@ mod tests {
         /// The labels of the image a build makes, which it inherits from its FROM.
         built_labels: BTreeMap<String, String>,
         fail_build: bool,
+        /// Sidecars exit straight after starting when the gateway they join runs anything but OLD.
+        sidecar_fails_with_new: bool,
     }
 
     fn managed_labels() -> BTreeMap<String, String> {
@@ -773,6 +807,9 @@ mod tests {
         async fn tag(&self, image: &str, reference: &str) -> anyhow::Result<()> {
             self.log(format!("tag {image} {reference}"))
         }
+        async fn logs_tail(&self, name: &str, _: usize) -> anyhow::Result<String> {
+            Ok(if name == "socket-proxy" { "proxy: cannot reach the engine\n".into() } else { String::new() })
+        }
         async fn volume_exists(&self, name: &str) -> anyhow::Result<bool> {
             Ok(self.volumes.borrow().contains_key(name))
         }
@@ -816,13 +853,15 @@ mod tests {
         }
         async fn start(&self, name: &str) -> anyhow::Result<()> {
             let mut containers = self.containers.borrow_mut();
+            let mut exits = false;
             if let Some(gateway) = containers[name].network_of.clone() {
                 // Joining a network namespace needs the container that owns it, running.
-                let owner = containers.get(&gateway).filter(|g| g.running).map(|_| ());
-                owner.ok_or_else(|| anyhow!("{name} cannot join {gateway}, which is not running"))?;
+                let owner = containers.get(&gateway).filter(|g| g.running);
+                let owner = owner.ok_or_else(|| anyhow!("{name} cannot join {gateway}, which is not running"))?;
+                exits = self.sidecar_fails_with_new && owner.image != OLD;
             }
             let c = containers.get_mut(name).unwrap();
-            c.running = true;
+            c.running = !exits;
             if c.image != BROKEN && c.image != PROXY && c.state_in_volume {
                 // Whatever version runs migrates the state to its own format, as a real upgrade does.
                 self.volumes.borrow_mut().insert("nucleo-state".into(), vec![format!("db@{}", version_of(&c.image))]);
@@ -1014,6 +1053,23 @@ mod tests {
         let plan = block_on(prepare_rollback(&engine, None)).unwrap();
         block_on(apply_rollback(&engine, &plan, Duration::from_secs(5), &mut |_| {})).unwrap();
         assert!(engine.containers.borrow()["nucleo-gateway"].settings.is_empty(), "the old environment is back");
+    }
+
+    #[test]
+    fn a_sidecar_that_exits_after_the_update_rolls_it_back_and_is_named_with_its_log() {
+        let engine = Engine { sidecar_fails_with_new: true, ..Engine::adoptable() };
+        let plan = plan_update(&block_on(prepare(&engine, &adopting(LOCAL))).unwrap(), &adopting(LOCAL)).join("\n");
+        assert!(plan.contains("and check it stays running"), "{plan}");
+        let mut said = vec![];
+        let err = block_on(apply_update(&engine, &adopting(LOCAL), &mut |l| said.push(l.to_string())))
+            .unwrap_err()
+            .to_string();
+        assert!(err.starts_with("the update failed and was rolled back"), "{err}");
+        assert!(err.contains("socket-proxy stopped") && err.contains("proxy: cannot reach the engine"), "{err}");
+        assert!(said.contains(&"Checking that socket-proxy stays running".to_string()), "{said:?}");
+        let containers = engine.containers.borrow();
+        assert!(containers["nucleo-gateway"].running && containers["nucleo-gateway"].image == OLD);
+        assert!(containers["socket-proxy"].running, "back with the old gateway, the sidecar runs again");
     }
 
     #[test]

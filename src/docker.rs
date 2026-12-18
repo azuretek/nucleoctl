@@ -185,6 +185,17 @@ impl Runtime for DockerRuntime {
         self.docker.tag_image(image, Some(options)).await.with_context(|| format!("tagging {image} as {reference}"))
     }
 
+    async fn logs_tail(&self, name: &str, lines: usize) -> anyhow::Result<String> {
+        let options = LogsOptionsBuilder::new().stdout(true).stderr(true).tail(&lines.to_string()).build();
+        let logs: Vec<LogOutput> = self
+            .docker
+            .logs(name, Some(options))
+            .try_collect()
+            .await
+            .with_context(|| format!("reading {name}'s log"))?;
+        Ok(logs.iter().map(|l| l.to_string()).collect())
+    }
+
     async fn volume_exists(&self, name: &str) -> anyhow::Result<bool> {
         match self.docker.inspect_volume(name).await {
             Ok(_) => Ok(true),
