@@ -217,6 +217,13 @@ jobs:
           }
           at() { "$NUCLEOCTL" status --json | jq -e --arg v "$1" '.health == "healthy" and .version == $v' > /dev/null || { echo "expected a healthy $1" >&2; exit 1; }; }
           reaches
+          # A one-off run in the gateway's network (docker run --rm), such as a household watcher, is neither a second
+          # gateway nor a sidecar: status still finds one gateway, and the plan does not recreate it.
+          docker run -d --rm --name one-off --network container:nucleo-gateway --entrypoint sleep "nucleo-gateway:$OLDER-local" 3600 > /dev/null
+          at "$OLDER"
+          plan=$("$NUCLEOCTL" update --image "nucleo-gateway:$OLDER-local" --adopt --no-state-backup --env-file - <<< 'EXAMPLE_SECRET=planned')
+          grep -q 'Recreate socket-proxy, which runs' <<< "$plan" && ! grep -q one-off <<< "$plan" || { echo "$plan" >&2; exit 1; }
+          docker rm -f one-off > /dev/null
           # update --build builds this folder's Dockerfile on the newest release and tags it by that release, changing no container.
           base="ghcr.io/azuretek/nucleo-gateway:$NEWEST"
           local_image="nucleo-gateway:$NEWEST-local"
