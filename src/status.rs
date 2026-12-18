@@ -193,6 +193,9 @@ mod tests {
             self.sizes.clone().ok_or_else(|| anyhow!("this runtime cannot measure volumes"))
         }
         // status never changes anything, so none of these is reached.
+        async fn logs_tail(&self, _: &str, _: usize) -> anyhow::Result<String> {
+            unreachable!()
+        }
         async fn pull(&self, _: &str, _: &mut dyn FnMut(&str)) -> anyhow::Result<()> {
             unreachable!()
         }
