@@ -24,6 +24,10 @@ const BACKUP_MARKER: &str = ".nucleoctl-backup-complete";
 const FROM: &str = "/nucleoctl/from";
 const TO: &str = "/nucleoctl/to";
 /// The release label every Núcleo image carries.
+/// The variable a gateway reads its stop deadline from, since it cannot ask a container runtime from inside.
+pub const STOP_TIMEOUT_ENV: &str = "OPENCLAW_STOP_TIMEOUT_MS";
+/// What Docker gives a container that names no stop timeout.
+pub const DOCKER_DEFAULT_STOP_TIMEOUT_S: i64 = 10;
 pub const IMAGE_VERSION: &str = "org.opencontainers.image.version";
 /// How long a recreated sidecar must keep running after it started, so one that exits straight away is caught.
 const SIDECAR_STEADY: Duration = if cfg!(test) { Duration::ZERO } else { Duration::from_secs(5) };
@@ -53,6 +57,13 @@ pub struct UpdateOptions {
     pub unset: Vec<String>,
     /// The channel the new container is labelled to follow; the old container's label stays when `None`.
     pub channel: Option<crate::release::Channel>,
+    /// The new container's stop timeout in seconds; the old container's when `None`.
+    pub stop_timeout_s: Option<i64>,
+}
+
+/// The stop timeout a new container gets: the one asked for, else the old container's, else the runtime's default.
+fn stop_timeout_of(options: &UpdateOptions, detail: &ContainerDetail) -> i64 {
+    options.stop_timeout_s.or(detail.stop_timeout_s).unwrap_or(DOCKER_DEFAULT_STOP_TIMEOUT_S)
 }
 
 /// A name a shell accepts for a variable: a letter or underscore, then letters, digits and underscores.
@@ -211,6 +222,9 @@ pub async fn prepare<R: Runtime>(runtime: &R, options: &UpdateOptions) -> anyhow
     let local = image.as_ref().is_some_and(|i| !i.from_registry);
     // An image already here says its own version; otherwise its tag does until it is pulled.
     let target = image.and_then(|i| i.labels.get(IMAGE_VERSION).cloned()).or_else(|| version_of_image(&options.image));
+    if options.env.contains_key(STOP_TIMEOUT_ENV) {
+        bail!("{STOP_TIMEOUT_ENV} follows the container's stop timeout; set it with --stop-timeout instead");
+    }
     for name in &options.unset {
         match runtime.env_names(&detail.name).await?.iter().find(|e| &e.name == name) {
             None => bail!("{} has no environment variable {name} to unset", detail.name),
@@ -286,6 +300,13 @@ pub fn plan_update(prepared: &Prepared, options: &UpdateOptions) -> Vec<String> 
     if !options.unset.is_empty() {
         create.push_str(&format!(", leaving out {}", options.unset.join(", ")));
     }
+    let stop = stop_timeout_of(options, &prepared.detail);
+    create.push_str(&match (options.stop_timeout_s, prepared.detail.stop_timeout_s) {
+        (Some(new), Some(old)) if new != old => format!(", a stop timeout of {new} s instead of {old} s"),
+        (Some(new), None) => format!(", a stop timeout of {new} s instead of the runtime's default"),
+        _ => format!(", the same stop timeout of {stop} s"),
+    });
+    create.push_str(&format!(", and {STOP_TIMEOUT_ENV}={} so the gateway sizes its shutdown to it", stop * 1000));
     if !is_managed(&prepared.detail) {
         create.push_str("; it is labelled as nucleoctl's, without the Docker Compose labels of the old one");
     }
@@ -381,6 +402,9 @@ async fn swap<R: Runtime>(
     say(&format!("Keeping the old container as {}", previous(name)));
     runtime.rename(name, &previous(name)).await?;
     say(&format!("Creating and starting {name} from {}", options.image));
+    let stop = stop_timeout_of(options, &prepared.detail);
+    let mut env = options.env.clone();
+    env.insert(STOP_TIMEOUT_ENV.into(), (stop * 1000).to_string());
     let change = Recreate {
         image: Some(options.image.clone()),
         labels: {
@@ -392,8 +416,9 @@ async fn swap<R: Runtime>(
         },
         drop_label_prefixes: vec![COMPOSE_LABELS.into()],
         network_of: None,
-        env: options.env.clone(),
+        env,
         unset: options.unset.clone(),
+        stop_timeout_s: Some(stop),
     };
     runtime.recreate(&previous(name), name, &change).await?;
     runtime.start(name).await?;
@@ -748,6 +773,7 @@ mod tests {
         settings: Vec<String>,
         /// Whether the state is a Docker volume nucleoctl can copy, or a folder on the host.
         state_in_volume: bool,
+        stop_timeout: Option<i64>,
     }
 
     /// A small Docker engine: containers and volumes that the operations really change.
@@ -850,6 +876,7 @@ mod tests {
                 labels: c.labels.clone(),
                 command: vec!["node".into(), "dist/index.js".into(), "gateway".into()],
                 port: Some(PortMapping { listen: "127.0.0.1".into(), host_port: 18789, container_port: 18789 }),
+                stop_timeout_s: c.stop_timeout,
                 ..Default::default()
             }))
         }
@@ -1037,7 +1064,12 @@ mod tests {
             let image = change.image.clone().unwrap_or(old.image);
             let mut settings = old.settings.clone();
             settings.retain(|s| {
-                !change.unset.iter().any(|n| *s == format!("env {n}") || s.starts_with(&format!("env {n}=")))
+                // As Docker's with_env does: a name being set replaces its old value, and an unset name goes.
+                !change
+                    .unset
+                    .iter()
+                    .chain(change.env.keys())
+                    .any(|n| *s == format!("env {n}") || s.starts_with(&format!("env {n}=")))
             });
             settings.extend(change.env.iter().map(|(name, value)| format!("env {name}={value}")));
             let new = C {
@@ -1046,6 +1078,7 @@ mod tests {
                 labels,
                 network_of: change.network_of.clone().or(old.network_of),
                 settings,
+                stop_timeout: change.stop_timeout_s.or(old.stop_timeout),
                 ..old
             };
             self.containers.borrow_mut().insert(name.into(), new);
@@ -1079,6 +1112,7 @@ mod tests {
             env: BTreeMap::new(),
             unset: vec![],
             channel: None,
+            stop_timeout_s: None,
         }
     }
 
@@ -1207,7 +1241,10 @@ mod tests {
         let plan = plan_update(&block_on(prepare(&engine, &unset)).unwrap(), &unset).join("\n");
         assert!(plan.contains("leaving out LOG_LEVEL") && !plan.contains("debug"), "{plan}");
         block_on(apply_update(&engine, &unset, &mut |_| {})).unwrap();
-        assert_eq!(engine.containers.borrow()["nucleo-gateway"].settings, ["env API_KEY=kept"]);
+        assert_eq!(
+            engine.containers.borrow()["nucleo-gateway"].settings,
+            ["env API_KEY=kept", "env OPENCLAW_STOP_TIMEOUT_MS=10000"]
+        );
         let plan = block_on(prepare_rollback(&engine, None)).unwrap();
         block_on(apply_rollback(&engine, &plan, Duration::from_secs(5), &mut |_| {})).unwrap();
         assert!(engine.containers.borrow()["nucleo-gateway"].settings.contains(&"env LOG_LEVEL=debug".into()));
@@ -1265,6 +1302,35 @@ mod tests {
         let rotate = UpdateOptions { env: BTreeMap::from([("A".into(), "b".into())]), ..options(NEW) };
         block_on(apply_update(&engine, &rotate, &mut |_| {})).unwrap();
         assert_eq!(label(&engine).as_deref(), Some("dev"), "an update that names no channel keeps the label");
+    }
+
+    #[test]
+    fn an_update_keeps_the_stop_timeout_or_changes_it_and_always_tells_the_gateway() {
+        let engine = Engine::installed();
+        engine.containers.borrow_mut().get_mut("nucleo-gateway").unwrap().stop_timeout = Some(30);
+        let gateway = |e: &Engine| e.containers.borrow()["nucleo-gateway"].clone();
+        let keep = options(NEW);
+        let plan = plan_update(&block_on(prepare(&engine, &keep)).unwrap(), &keep).join("\n");
+        assert!(plan.contains("the same stop timeout of 30 s, and OPENCLAW_STOP_TIMEOUT_MS=30000"), "{plan}");
+        block_on(apply_update(&engine, &keep, &mut |_| {})).unwrap();
+        assert_eq!(gateway(&engine).stop_timeout, Some(30));
+        assert!(gateway(&engine).settings.contains(&"env OPENCLAW_STOP_TIMEOUT_MS=30000".to_string()));
+
+        let change = UpdateOptions { stop_timeout_s: Some(45), allow_downgrade: true, ..options(OLD) };
+        let plan = plan_update(&block_on(prepare(&engine, &change)).unwrap(), &change).join("\n");
+        assert!(plan.contains("a stop timeout of 45 s instead of 30 s, and OPENCLAW_STOP_TIMEOUT_MS=45000"), "{plan}");
+        block_on(apply_update(&engine, &change, &mut |_| {})).unwrap();
+        assert_eq!(gateway(&engine).stop_timeout, Some(45));
+        let set: Vec<String> = gateway(&engine).settings.into_iter().filter(|s| s.contains("STOP_TIMEOUT")).collect();
+        assert_eq!(set, ["env OPENCLAW_STOP_TIMEOUT_MS=45000"], "the variable follows the timeout, never two of it");
+    }
+
+    #[test]
+    fn the_stop_timeout_variable_is_refused_from_an_environment_file() {
+        let engine = Engine::installed();
+        let env = BTreeMap::from([("OPENCLAW_STOP_TIMEOUT_MS".to_string(), "5000".to_string())]);
+        let err = block_on(prepare(&engine, &UpdateOptions { env, ..options(OLD) })).err().unwrap().to_string();
+        assert!(err.contains("set it with --stop-timeout"), "{err}");
     }
 
     #[test]

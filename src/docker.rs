@@ -116,6 +116,7 @@ impl Runtime for DockerRuntime {
             labels: config.labels.unwrap_or_default().into_iter().collect(),
             command: config.cmd.unwrap_or_default(),
             port,
+            stop_timeout_s: config.stop_timeout,
         }))
     }
 
@@ -271,6 +272,9 @@ impl Runtime for DockerRuntime {
             cmd: Some(spec.command.clone()),
             labels: Some(spec.labels.clone().into_iter().collect()),
             exposed_ports: Some(vec![port.clone()]),
+            // The runtime's deadline, and the same deadline told to the gateway, which cannot read it from inside.
+            stop_timeout: Some(spec.stop_timeout_s),
+            env: Some(vec![format!("{}={}", crate::update::STOP_TIMEOUT_ENV, spec.stop_timeout_s * 1000)]),
             // Upstream's compose health check: the image's own waits three minutes before its first check.
             healthcheck: Some(HealthConfig {
                 test: Some(vec!["CMD".into(), "node".into(), "dist/docker-healthcheck.js".into()]),
@@ -708,7 +712,7 @@ impl Runtime for DockerRuntime {
             volumes: own(config.volumes, &old_image.volumes),
             healthcheck: config.healthcheck.filter(|h| Some(h) != old_image.healthcheck.as_ref()),
             stop_signal: config.stop_signal.filter(|s| Some(s) != old_image.stop_signal.as_ref()),
-            stop_timeout: config.stop_timeout,
+            stop_timeout: change.stop_timeout_s.or(config.stop_timeout),
             tty: config.tty,
             open_stdin: config.open_stdin,
             labels: Some(labels.into_iter().collect()),

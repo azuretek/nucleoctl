@@ -22,6 +22,9 @@ pub const LABEL_VERSION: &str = "nucleoctl.version";
 const BATCH_PATH: &str = "/tmp/nucleoctl-config.json";
 const HEALTH_DEADLINE: Duration = Duration::from_secs(300);
 
+/// The stop timeout a new install gets: short enough to stop cleanly where an instance is reclaimed at short notice.
+pub const DEFAULT_STOP_TIMEOUT_S: i64 = 30;
+
 pub struct Options {
     /// The channel the gateway is labelled to follow, so later updates follow it too.
     pub channel: crate::release::Channel,
@@ -30,6 +33,8 @@ pub struct Options {
     pub volume: String,
     pub listen: String,
     pub port: u16,
+    /// Seconds the runtime waits after SIGTERM before it kills the gateway, told to the gateway as well.
+    pub stop_timeout_s: i64,
 }
 
 impl Options {
@@ -90,8 +95,8 @@ pub fn plan(options: &Options) -> Vec<String> {
         ),
         format!(
             "Create the container {}: published on {}:{}, restarted unless stopped, NET_RAW and NET_ADMIN dropped, \
-             no new privileges, no Docker socket",
-            options.name, options.listen, options.port
+             no new privileges, no Docker socket, a stop timeout of {} s told to the gateway as OPENCLAW_STOP_TIMEOUT_MS",
+            options.name, options.listen, options.port, options.stop_timeout_s
         ),
         "Start it and wait up to 5 minutes for its health check".into(),
         "Check that the new token signs in, then print the Control UI address".into(),
@@ -177,6 +182,7 @@ async fn make<R: Runtime>(
             listen: options.listen.clone(),
             host_port: options.port,
             container_port: CONTAINER_PORT,
+            stop_timeout_s: options.stop_timeout_s,
             labels: {
                 let mut labels = labels();
                 labels.insert(crate::release::LABEL_CHANNEL.into(), options.channel.to_string());
@@ -398,6 +404,13 @@ mod tests {
         }
     }
 
+    #[test]
+    fn installs_with_a_30_second_stop_timeout_told_to_the_gateway() {
+        let plan = plan(&options()).join("\n");
+        assert!(plan.contains("a stop timeout of 30 s told to the gateway as OPENCLAW_STOP_TIMEOUT_MS"), "{plan}");
+        assert_eq!(DEFAULT_STOP_TIMEOUT_S, 30);
+    }
+
     fn options() -> Options {
         Options {
             channel: crate::release::Channel::Dev,
@@ -406,6 +419,7 @@ mod tests {
             volume: DEFAULT_VOLUME.into(),
             listen: DEFAULT_LISTEN.into(),
             port: DEFAULT_PORT,
+            stop_timeout_s: DEFAULT_STOP_TIMEOUT_S,
         }
     }
 
@@ -536,6 +550,7 @@ mod tests {
             host_port: 0,
             container_port: 0,
             labels: BTreeMap::new(),
+            stop_timeout_s: DEFAULT_STOP_TIMEOUT_S,
         });
         assert_eq!(block_on(token(&fake, None)).unwrap(), "abc123");
         assert!(fake.calls.borrow().contains(&"read /srv/app/.openclaw/openclaw.json".to_string()));

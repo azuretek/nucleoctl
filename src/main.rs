@@ -77,6 +77,10 @@ enum Command {
         /// The named volume that keeps the gateway's state.
         #[arg(long, default_value = install::DEFAULT_VOLUME)]
         volume: String,
+        /// Seconds the runtime waits after SIGTERM before it kills the gateway. The gateway is told the same deadline
+        /// and sizes its shutdown to fit; 30 seconds lets it run where an instance is reclaimed at short notice.
+        #[arg(long, value_name = "SECONDS", default_value_t = install::DEFAULT_STOP_TIMEOUT_S, value_parser = clap::value_parser!(i64).range(1..=3600))]
+        stop_timeout: i64,
         /// Make the install, rather than only printing the plan.
         #[arg(long)]
         apply: bool,
@@ -128,6 +132,10 @@ enum Command {
         /// the gateway with a new environment, such as a rotated key, and rollback returns to the old one.
         #[arg(long, value_name = "FILE")]
         env_file: Option<std::path::PathBuf>,
+        /// Seconds the runtime waits after SIGTERM before it kills the new gateway; the old container's when omitted.
+        /// The gateway is told the same deadline as OPENCLAW_STOP_TIMEOUT_MS.
+        #[arg(long, value_name = "SECONDS", value_parser = clap::value_parser!(i64).range(1..=3600))]
+        stop_timeout: Option<i64>,
         /// Make the update, rather than only printing the plan.
         #[arg(long)]
         apply: bool,
@@ -454,14 +462,14 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             }
             Ok(if status.is_healthy() { ExitCode::SUCCESS } else { ExitCode::from(3) })
         }
-        Command::Install { version, channel, image, listen, port, name, volume, apply } => {
+        Command::Install { version, channel, image, listen, port, name, volume, stop_timeout, apply } => {
             let channel = channel.unwrap_or_default();
             let image = match (image, version) {
                 (Some(image), _) => image,
                 (None, Some(version)) => release::image_for_version(release::DEFAULT_IMAGE_REPO, &version),
                 (None, None) => release::newest_image(release::DEFAULT_RELEASES_REPO, channel)?,
             };
-            let options = install::Options { channel, image, name, volume, listen, port };
+            let options = install::Options { channel, image, name, volume, listen, port, stop_timeout_s: stop_timeout };
             let docker = docker::DockerRuntime::connect().await?;
             install::check(&docker, &options).await?;
             if !apply {
@@ -487,6 +495,7 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             adopt,
             no_state_backup,
             env_file,
+            stop_timeout,
             apply,
             probe_model,
             ..
@@ -567,6 +576,7 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                 env,
                 unset: vec![],
                 channel: channel.or(from_channel.as_ref().map(|_| follows)),
+                stop_timeout_s: stop_timeout,
             };
             if !apply {
                 let prepared = update::prepare(&docker, &options).await?;
@@ -745,6 +755,7 @@ async fn env_command(action: EnvAction) -> anyhow::Result<ExitCode> {
         env,
         unset,
         channel: None,
+        stop_timeout_s: None,
     };
     if !roll.apply {
         let prepared = update::prepare(&docker, &options).await?;

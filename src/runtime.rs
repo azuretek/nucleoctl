@@ -43,6 +43,8 @@ pub struct ContainerDetail {
     pub command: Vec<String>,
     /// The first published port, when there is one.
     pub port: Option<PortMapping>,
+    /// Seconds the runtime waits after SIGTERM before it kills the container; `None` is the runtime's default.
+    pub stop_timeout_s: Option<i64>,
 }
 
 /// A container port published on a host address and port.
@@ -88,6 +90,8 @@ pub struct GatewaySpec {
     pub host_port: u16,
     pub container_port: u16,
     pub labels: BTreeMap<String, String>,
+    /// Seconds the runtime waits after SIGTERM before it kills the gateway, also told to the gateway itself.
+    pub stop_timeout_s: i64,
 }
 
 /// How a new container differs from the container whose settings it copies.
@@ -105,6 +109,8 @@ pub struct Recreate {
     pub env: BTreeMap<String, String>,
     /// Environment variables the old container set that the new one leaves out.
     pub unset: Vec<String>,
+    /// The new container's stop timeout in seconds; the old container's when `None`.
+    pub stop_timeout_s: Option<i64>,
 }
 
 /// A variable in a container's environment, by name only: nucleoctl never reads a value back out.

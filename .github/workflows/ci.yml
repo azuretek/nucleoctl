@@ -141,6 +141,8 @@ jobs:
         run: |
           "$NUCLEOCTL" install --channel dev --version "$OLDER" --apply | tee install.log
           [ "$("$NUCLEOCTL" status --json | jq -r .channel)" = dev ] || { echo "the install is not labelled with its channel" >&2; exit 1; }
+          stop() { docker inspect -f '{{.Config.StopTimeout}} {{range .Config.Env}}{{println .}}{{end}}' nucleo-gateway | grep -E '^[0-9]+ |^OPENCLAW_STOP_TIMEOUT_MS=' | tr '\n' ' '; }
+          [ "$(stop)" = "30 OPENCLAW_STOP_TIMEOUT_MS=30000 " ] || { echo "install set the stop timeout or its variable wrong: $(stop)" >&2; exit 1; }
       - name: the install is healthy, holds its token and refuses a second install
         run: |
           # The token is never printed: steps read it into a variable and keep only its SHA-256 across steps. The
@@ -172,8 +174,12 @@ jobs:
           docker exec nucleo-gateway touch "$state/made-before-update"
           # No --channel: the update follows the gateway's own, dev, so it takes the newest dev build.
           "$NUCLEOCTL" update | grep -q '^  1. Follow the dev channel' || { echo "the update did not follow the gateway's channel" >&2; exit 1; }
-          "$NUCLEOCTL" update --apply
+          "$NUCLEOCTL" update --stop-timeout 45 | grep -q 'a stop timeout of 45 s instead of 30 s, and OPENCLAW_STOP_TIMEOUT_MS=45000' || { echo "the plan does not name the new stop timeout" >&2; exit 1; }
+          "$NUCLEOCTL" update --stop-timeout 45 --apply
           [ "$("$NUCLEOCTL" status --json | jq -r .channel)" = dev ] || { echo "the update lost the channel" >&2; exit 1; }
+          got=$(docker inspect -f '{{.Config.StopTimeout}} {{range .Config.Env}}{{println .}}{{end}}' nucleo-gateway | grep -E '^[0-9]+ |^OPENCLAW_STOP_TIMEOUT_MS=' | tr '\n' ' ')
+          [ "$got" = "45 OPENCLAW_STOP_TIMEOUT_MS=45000 " ] || { echo "the update did not move both: $got" >&2; exit 1; }
+          [ "$("$NUCLEOCTL" status --json | jq -r .stop_timeout_s)" = 45 ] || { echo "status does not show the stop timeout" >&2; exit 1; }
           healthy_at "$NEWEST"
           [ "$("$NUCLEOCTL" token | tr -d '\n' | sha256sum | cut -d' ' -f1)" = "$TOKEN_SHA256" ] || { echo "the update changed the token" >&2; exit 1; }
           if "$NUCLEOCTL" update --apply; then echo "an update to the running release did not refuse" >&2; exit 1; fi

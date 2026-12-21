@@ -62,6 +62,16 @@ If the new version's health check fails, the container stops, or `--health-deadl
 
 Containers that run in the gateway's network namespace (Docker's `network_mode: container:` or Compose's `network_mode: service:`), such as a socket proxy, lose their network whenever the gateway restarts. `update` and `rollback` recreate them after the gateway is healthy, so they join the container running now.
 
+### Stop timeout
+
+The runtime gives a stopping gateway a stop timeout after SIGTERM, then kills it. A gateway in a container cannot read that deadline from inside, so nucleoctl tells it: every gateway container it creates has `OPENCLAW_STOP_TIMEOUT_MS` set to its stop timeout, and the gateway sizes its drain and cleanup to fit ([Núcleo's shutdown budget](https://github.com/azuretek/nucleo/blob/main/distro/docs/SHUTDOWN.md)).
+
+`install` uses 30 seconds unless `--stop-timeout SECONDS` says otherwise. That is short enough for a gateway to stop cleanly on a spot or preemptible instance, which can be reclaimed with 30 seconds' notice. `update` keeps the running container's stop timeout unless `--stop-timeout` names a new one, and the plan says which. The variable is not set by hand: an environment file that sets it is refused. `status` shows the stop timeout.
+
+```
+$ nucleoctl update --stop-timeout 30 --apply
+```
+
 ### Channels
 
 `--channel stable` follows full releases and `--channel dev` the newest builds, pre-releases included. `install` labels the gateway with its channel (stable unless you name one), and a later `update` without `--channel` follows the gateway's own; naming one switches it. `--version` and `--image` still pick one release exactly. `self-update --channel` does the same for nucleoctl itself and remembers the choice. A channel with no release yet refuses rather than guess; today every release is a dev build, so use `--channel dev`.
