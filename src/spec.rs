@@ -37,6 +37,10 @@ pub struct Service {
     pub memory_limit: Option<i64>,
     pub memory_reservation: Option<i64>,
     pub cpus: Option<f64>,
+    /// The container's CPU weight against others, Docker's default being 1024.
+    pub cpu_shares: Option<i64>,
+    /// The container's block IO weight against others, 10 to 1000.
+    pub blkio_weight: Option<u16>,
     pub extra_hosts: Vec<String>,
     pub cap_add: Vec<String>,
     pub cap_drop: Vec<String>,
@@ -84,6 +88,8 @@ pub struct Health {
     pub timeout_seconds: Option<i64>,
     pub retries: Option<i64>,
     pub start_period_seconds: Option<i64>,
+    /// How often to check during the start period, when it differs from the interval.
+    pub start_interval_seconds: Option<i64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, clap::ValueEnum)]
@@ -187,6 +193,7 @@ fn compose_service(s: &Service) -> Value {
             ("timeout", h.timeout_seconds.map(|n| val(seconds(n)))),
             ("retries", h.retries.map(|n| Value::Number(n.into()))),
             ("start_period", h.start_period_seconds.map(|n| val(seconds(n)))),
+            ("start_interval", h.start_interval_seconds.map(|n| val(seconds(n)))),
         ])
     });
     let labels = (!s.labels.is_empty()).then(|| {
@@ -217,6 +224,8 @@ fn compose_service(s: &Service) -> Value {
         ("mem_limit", s.memory_limit.map(|n| Value::Number(n.into()))),
         ("mem_reservation", s.memory_reservation.map(|n| Value::Number(n.into()))),
         ("cpus", s.cpus.map(|c| Value::Number(c.into()))),
+        ("cpu_shares", s.cpu_shares.map(|n| Value::Number(n.into()))),
+        ("blkio_config", s.blkio_weight.map(|w| map(vec![("weight", Some(Value::Number(w.into())))]))),
         ("shm_size", s.shm_size.map(|n| Value::Number(n.into()))),
         ("init", s.init.map(Value::Bool)),
         ("privileged", s.privileged.then_some(Value::Bool(true))),
@@ -458,6 +467,23 @@ pub fn kubernetes(gateway: &Service, sidecars: &[Service]) -> anyhow::Result<Str
     if all.iter().any(|s| s.volumes.iter().any(|v| v.kind == VolumeKind::Volume)) {
         lines.push("Each PersistentVolumeClaim asks for 10Gi; size it for your state.".into());
     }
+    for s in &all {
+        let missing: Vec<&str> = [
+            (s.cpu_shares.is_some(), "cpu_shares"),
+            (s.blkio_weight.is_some(), "blkio weight"),
+            (s.healthcheck.as_ref().is_some_and(|h| h.start_interval_seconds.is_some()), "health check start_interval"),
+        ]
+        .into_iter()
+        .filter_map(|(has, name)| has.then_some(name))
+        .collect();
+        if !missing.is_empty() {
+            lines.push(format!(
+                "Kubernetes has no equivalent for {}'s {}, so these manifests leave it out.",
+                s.name,
+                missing.join(", ")
+            ));
+        }
+    }
     let mut out = header(gateway, sidecars, &lines);
     for doc in docs {
         out.push_str("---\n");
@@ -503,6 +529,7 @@ mod tests {
                 timeout_seconds: Some(5),
                 retries: Some(3),
                 start_period_seconds: Some(1200),
+                start_interval_seconds: None,
             }),
             restart: Some("unless-stopped".into()),
             memory_limit: Some(4 << 30),
@@ -564,6 +591,24 @@ mod tests {
         assert_eq!(containers[0]["resources"]["limits"]["memory"], val((4i64 << 30).to_string()));
         assert_eq!(docs[2]["spec"]["ports"][0]["port"], Value::Number(18789.into()));
         assert!(out.contains("kubectl create secret generic nucleo-gateway-env --from-env-file=FILE"), "{out}");
+    }
+
+    #[test]
+    fn writes_cpu_and_io_weights_and_the_start_interval_and_kubernetes_names_what_it_cannot() {
+        let mut gw = gateway();
+        gw.cpu_shares = Some(8192);
+        gw.blkio_weight = Some(1000);
+        gw.healthcheck.as_mut().unwrap().start_interval_seconds = Some(15);
+        let doc: Value = serde_yaml_ng::from_str(&compose(&gw, &[]).unwrap()).unwrap();
+        let g = &doc["services"]["gateway"];
+        assert_eq!(g["cpu_shares"], Value::Number(8192.into()));
+        assert_eq!(g["blkio_config"]["weight"], Value::Number(1000.into()));
+        assert_eq!(g["healthcheck"]["start_interval"], val("15s"));
+        let k8s = kubernetes(&gw, &[]).unwrap();
+        assert!(
+            k8s.contains("no equivalent for nucleo-gateway's cpu_shares, blkio weight, health check start_interval"),
+            "{k8s}"
+        );
     }
 
     #[test]
