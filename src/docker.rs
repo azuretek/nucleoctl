@@ -501,6 +501,7 @@ impl Runtime for DockerRuntime {
                 timeout_seconds: seconds(h.timeout),
                 retries: h.retries.filter(|r| *r > 0),
                 start_period_seconds: seconds(h.start_period),
+                start_interval_seconds: seconds(h.start_interval),
             })
         });
         let restart = host.restart_policy.clone().and_then(|p| {
@@ -520,6 +521,29 @@ impl Runtime for DockerRuntime {
             }
         };
         also(host.ulimits.as_ref().is_some_and(|v| !v.is_empty()), "ulimits");
+        // Everything else a container can carry that this format does not write, so none of it is dropped unnamed.
+        also(host.cpu_quota.is_some_and(|n| n > 0) || host.cpu_period.is_some_and(|n| n > 0), "cpu_quota/cpu_period");
+        also(host.cpuset_cpus.as_deref().is_some_and(|c| !c.is_empty()), "cpuset");
+        also(host.cpuset_mems.as_deref().is_some_and(|c| !c.is_empty()), "cpuset_mems");
+        also(host.memory_swap.is_some_and(|n| n != 0 && Some(n) != host.memory.map(|m| m * 2)), "memswap_limit");
+        also(host.memory_swappiness.is_some_and(|n| n >= 0), "mem_swappiness");
+        also(host.oom_kill_disable == Some(true), "oom_kill_disable");
+        also(host.oom_score_adj.is_some_and(|n| n != 0), "oom_score_adj");
+        also(host.blkio_weight_device.as_ref().is_some_and(|v| !v.is_empty()), "blkio weight_device");
+        also(
+            host.blkio_device_read_bps.as_ref().is_some_and(|v| !v.is_empty())
+                || host.blkio_device_write_bps.as_ref().is_some_and(|v| !v.is_empty())
+                || host.blkio_device_read_iops.as_ref().is_some_and(|v| !v.is_empty())
+                || host.blkio_device_write_iops.as_ref().is_some_and(|v| !v.is_empty()),
+            "blkio device limits",
+        );
+        also(host.cgroup_parent.as_deref().is_some_and(|c| !c.is_empty()), "cgroup_parent");
+        also(host.ipc_mode.as_deref().is_some_and(|m| !m.is_empty() && m != "private" && m != "shareable"), "ipc");
+        also(host.uts_mode.as_deref().is_some_and(|m| !m.is_empty()), "uts");
+        also(host.dns_options.as_ref().is_some_and(|v| !v.is_empty()), "dns_opt");
+        also(host.volumes_from.as_ref().is_some_and(|v| !v.is_empty()), "volumes_from");
+        also(host.links.as_ref().is_some_and(|v| !v.is_empty()), "links");
+        also(host.storage_opt.as_ref().is_some_and(|v| !v.is_empty()), "storage_opt");
         also(host.sysctls.as_ref().is_some_and(|v| !v.is_empty()), "sysctls");
         also(host.dns.as_ref().is_some_and(|v| !v.is_empty()), "dns");
         also(host.dns_search.as_ref().is_some_and(|v| !v.is_empty()), "dns_search");
@@ -559,6 +583,8 @@ impl Runtime for DockerRuntime {
             memory_limit: host.memory.filter(|n| *n > 0),
             memory_reservation: host.memory_reservation.filter(|n| *n > 0),
             cpus: host.nano_cpus.filter(|n| *n > 0).map(|n| n as f64 / 1e9),
+            cpu_shares: host.cpu_shares.filter(|n| *n > 0 && *n != 1024),
+            blkio_weight: host.blkio_weight.filter(|w| *w > 0),
             extra_hosts: host.extra_hosts.clone().unwrap_or_default(),
             cap_add: host.cap_add.clone().unwrap_or_default(),
             cap_drop: host.cap_drop.clone().unwrap_or_default(),
