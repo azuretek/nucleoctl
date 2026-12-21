@@ -26,6 +26,8 @@ pub struct Status {
     pub revision: Option<String>,
     /// The channel the gateway's updates follow, when nucleoctl labelled it with one.
     pub channel: Option<String>,
+    /// Seconds the runtime waits after SIGTERM before it kills the gateway; the runtime's default when absent.
+    pub stop_timeout_s: Option<i64>,
     pub volumes: Vec<VolumeStatus>,
     /// Things that could not be read, said out loud rather than shown as blanks.
     pub warnings: Vec<String>,
@@ -117,6 +119,7 @@ fn build(detail: ContainerDetail, size_of: impl Fn(&str) -> Option<i64>, mut war
         pin: label(LABEL_PIN),
         revision: label(LABEL_REVISION),
         channel: detail.labels.get(crate::release::LABEL_CHANNEL).cloned(),
+        stop_timeout_s: detail.stop_timeout_s,
         volumes: detail
             .volumes
             .iter()
@@ -168,6 +171,13 @@ pub fn render(status: &Status) -> String {
         version = format!("{version} ({})", details.join(", "));
     }
     row("Version", version);
+    row(
+        "Stop",
+        match status.stop_timeout_s {
+            Some(s) => format!("{s} s timeout"),
+            None => "the runtime's default timeout".into(),
+        },
+    );
     if let Some(channel) = &status.channel {
         row("Channel", channel.clone());
     }
