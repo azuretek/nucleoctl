@@ -232,11 +232,14 @@ pub async fn prepare<R: Runtime>(runtime: &R, options: &UpdateOptions) -> anyhow
             Some(_) => {}
         }
     }
+    // A new stop timeout is a change of its own, so the same image is recreated for it.
+    let new_stop = options.stop_timeout_s.is_some_and(|t| detail.stop_timeout_s != Some(t));
     if (detail.image == options.image || (current.is_some() && current == target))
         && options.env.is_empty()
         && options.unset.is_empty()
+        && !new_stop
     {
-        bail!("{} already runs {}; pass --env-file to recreate it with a new environment", detail.name, options.image);
+        bail!("{} already runs {}; pass --env-file or a new --stop-timeout to recreate it", detail.name, options.image);
     }
     if let (Some(from), Some(to)) = (current.as_deref().and_then(order), target.as_deref().and_then(order))
         && to < from
@@ -1323,6 +1326,22 @@ mod tests {
         assert_eq!(gateway(&engine).stop_timeout, Some(45));
         let set: Vec<String> = gateway(&engine).settings.into_iter().filter(|s| s.contains("STOP_TIMEOUT")).collect();
         assert_eq!(set, ["env OPENCLAW_STOP_TIMEOUT_MS=45000"], "the variable follows the timeout, never two of it");
+    }
+
+    #[test]
+    fn a_new_stop_timeout_alone_recreates_the_same_image_and_the_same_one_is_refused() {
+        let engine = Engine::installed();
+        engine.containers.borrow_mut().get_mut("nucleo-gateway").unwrap().stop_timeout = Some(60);
+        let same = UpdateOptions { stop_timeout_s: Some(60), ..options(OLD) };
+        let err = block_on(prepare(&engine, &same)).err().unwrap().to_string();
+        assert!(err.contains("already runs") && err.contains("--stop-timeout"), "{err}");
+        let shorter = UpdateOptions { stop_timeout_s: Some(30), ..options(OLD) };
+        let plan = plan_update(&block_on(prepare(&engine, &shorter)).unwrap(), &shorter).join("\n");
+        assert!(plan.contains("a stop timeout of 30 s instead of 60 s"), "{plan}");
+        block_on(apply_update(&engine, &shorter, &mut |_| {})).unwrap();
+        let gateway = engine.containers.borrow()["nucleo-gateway"].clone();
+        assert_eq!((gateway.image.as_str(), gateway.stop_timeout), (OLD, Some(30)));
+        assert!(gateway.settings.contains(&"env OPENCLAW_STOP_TIMEOUT_MS=30000".to_string()));
     }
 
     #[test]
