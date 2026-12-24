@@ -106,6 +106,8 @@ pub struct Prepared {
     keeps_old_generation: bool,
     /// A locally built image, used as it is rather than pulled.
     local: bool,
+    /// The image is on this engine already, whether it came from a registry or not.
+    present: bool,
     sharing: Vec<String>,
 }
 
@@ -219,6 +221,7 @@ pub async fn prepare<R: Runtime>(runtime: &R, options: &UpdateOptions) -> anyhow
     };
     let current = detail.image_labels.get(IMAGE_VERSION).cloned();
     let image = runtime.local_image(&options.image).await?;
+    let present = image.is_some();
     let local = image.as_ref().is_some_and(|i| !i.from_registry);
     // An image already here says its own version; otherwise its tag does until it is pulled.
     let target = image.and_then(|i| i.labels.get(IMAGE_VERSION).cloned()).or_else(|| version_of_image(&options.image));
@@ -258,7 +261,7 @@ pub async fn prepare<R: Runtime>(runtime: &R, options: &UpdateOptions) -> anyhow
             None => false,
         };
     let sharing = sharing(runtime, &detail.name).await?;
-    Ok(Prepared { detail, state, current, target, keeps_old_generation, local, sharing })
+    Ok(Prepared { detail, state, current, target, keeps_old_generation, local, present, sharing })
 }
 
 pub fn plan_update(prepared: &Prepared, options: &UpdateOptions) -> Vec<String> {
@@ -274,7 +277,11 @@ pub fn plan_update(prepared: &Prepared, options: &UpdateOptions) -> Vec<String> 
     let mut steps = vec![if prepared.local {
         format!("Use the local image {} ({versions})", options.image)
     } else {
-        format!("Pull {} ({versions})", options.image)
+        if prepared.present {
+            format!("Pull {} if the registry has it, else use the copy already here ({versions})", options.image)
+        } else {
+            format!("Pull {} ({versions})", options.image)
+        }
     }];
     if prepared.keeps_old_generation {
         let mut kept = vec![previous(name)];
@@ -344,7 +351,14 @@ pub async fn apply_update<R: Runtime>(
     let name = prepared.detail.name.clone();
     if !prepared.local {
         say(&format!("Pulling {}", options.image));
-        runtime.pull(&options.image, &mut |line| say(&format!("  {line}"))).await?;
+        if let Err(err) = runtime.pull(&options.image, &mut |line| say(&format!("  {line}"))).await {
+            // Some engines record a registry digest for an image built on the host, so a copy here is not always one
+            // a registry has. A copy here of the tag asked for is that image, so it is used rather than failing.
+            if !prepared.present {
+                return Err(err);
+            }
+            say(&format!("Could not pull {} ({err:#}); using the copy already here", options.image));
+        }
     }
     if prepared.keeps_old_generation {
         say("Deleting what the last update kept for rollback");
@@ -786,6 +800,10 @@ mod tests {
         volumes: RefCell<BTreeMap<String, Vec<String>>>,
         calls: RefCell<Vec<String>>,
         fail_copy: bool,
+        /// The registry refuses every pull, as it does an image that was only ever built on the host.
+        pull_fails: bool,
+        /// The local build carries a registry digest, as some engines record for an image built on the host.
+        registry_copy: bool,
         /// Stops the engine after this call, the way Ctrl-C would.
         interrupt_after: std::cell::Cell<Option<&'static str>>,
         /// What the gateway's lock listing prints; no lock files when empty.
@@ -887,7 +905,11 @@ mod tests {
             Ok(BTreeMap::new())
         }
         async fn pull(&self, image: &str, _: &mut dyn FnMut(&str)) -> anyhow::Result<()> {
-            self.log(format!("pull {image}"))
+            self.log(format!("pull {image}"))?;
+            if self.pull_fails {
+                bail!("pull access denied for {image}, repository does not exist");
+            }
+            Ok(())
         }
         async fn build(
             &self,
@@ -1053,7 +1075,7 @@ mod tests {
             }
             Ok((image == LOCAL).then(|| LocalImage {
                 labels: BTreeMap::from([(IMAGE_VERSION.into(), version_of(NEW))]),
-                from_registry: false,
+                from_registry: self.registry_copy,
             }))
         }
         async fn recreate(&self, from: &str, name: &str, change: &Recreate) -> anyhow::Result<()> {
@@ -1350,6 +1372,25 @@ mod tests {
         let env = BTreeMap::from([("OPENCLAW_STOP_TIMEOUT_MS".to_string(), "5000".to_string())]);
         let err = block_on(prepare(&engine, &UpdateOptions { env, ..options(OLD) })).err().unwrap().to_string();
         assert!(err.contains("set it with --stop-timeout"), "{err}");
+    }
+
+    #[test]
+    fn a_copy_here_with_a_registry_digest_is_used_when_the_pull_is_refused() {
+        let engine = Engine { pull_fails: true, registry_copy: true, ..Engine::adoptable() };
+        let plan = plan_update(&block_on(prepare(&engine, &adopting(LOCAL))).unwrap(), &adopting(LOCAL)).join("\n");
+        assert!(plan.contains("if the registry has it, else use the copy already here"), "{plan}");
+        let mut said = vec![];
+        block_on(apply_update(&engine, &adopting(LOCAL), &mut |l| said.push(l.to_string()))).unwrap();
+        assert!(
+            said.iter().any(|l| l.starts_with("Could not pull") && l.ends_with("using the copy already here")),
+            "{said:?}"
+        );
+        assert_eq!(engine.containers.borrow()["nucleo-gateway"].image, LOCAL);
+        let engine = Engine { pull_fails: true, ..Engine::installed() };
+        assert!(
+            block_on(apply_update(&engine, &options(NEW), &mut |_| {})).is_err(),
+            "with no copy here a refused pull fails"
+        );
     }
 
     #[test]
