@@ -153,6 +153,21 @@ $ nucleoctl spec > compose.yaml
 $ nucleoctl spec --format kubernetes > nucleo.yaml
 ```
 
+### Apply a Compose file
+
+`nucleoctl update --spec compose.yaml` applies a file in the format `nucleoctl spec` writes, so the setup can be exported, edited and applied. The gateway's section goes onto the new gateway: its mounts, ports, networks, limits, health check, restart policy and labels. The file's image is used unless `--image`, `--build`, `--version` or `--channel` names one, and its `stop_grace_period` unless `--stop-timeout` is given. Each sidecar the file lists is created, recreated or kept in the gateway's network, and the plan names which and why.
+
+The file never needs a secret written in it. A variable written as `${NAME}` keeps the value the running container has, or takes the one `--env-file` gives; a value written out is set as it is; and a variable the container sets that the file leaves out is unset. nucleoctl refuses a variable with no value anywhere, a container running in the gateway's network that the file does not list (it removes nothing it was not told about), a key it does not apply, named rather than ignored, and a file that already matches what runs.
+
+```
+$ nucleoctl spec > compose.yaml
+$ $EDITOR compose.yaml
+$ nucleoctl update --spec compose.yaml
+$ nucleoctl update --spec compose.yaml --apply
+```
+
+`nucleoctl rollback` undoes the whole update: the old gateway comes back, a sidecar the update created is removed, and one it changed is put back as it was.
+
 ### Status
 
 ```

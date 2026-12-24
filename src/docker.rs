@@ -414,13 +414,17 @@ impl Runtime for DockerRuntime {
             .iter()
             .filter(|e| !inherited.contains(e))
             .map(|e| e.split_once('=').map_or(e.as_str(), |(n, _)| n).to_string())
+            // nucleoctl sets this itself from the stop timeout, so a file never needs to.
+            .filter(|n| n != crate::update::STOP_TIMEOUT_ENV)
             .collect();
         let image_labels = image.labels.clone().unwrap_or_default();
         let labels = config
             .labels
             .unwrap_or_default()
             .into_iter()
-            .filter(|(k, v)| image_labels.get(k) != Some(v) && !k.starts_with("com.docker.compose."))
+            .filter(|(k, v)| {
+                image_labels.get(k) != Some(v) && !k.starts_with("com.docker.compose.") && !k.starts_with("nucleoctl.")
+            })
             .collect();
         let mut volumes = vec![];
         let mut unexpressed = vec![];
@@ -635,6 +639,14 @@ impl Runtime for DockerRuntime {
             .collect())
     }
 
+    async fn env_matching(&self, name: &str, values: &BTreeMap<String, String>) -> anyhow::Result<Vec<String>> {
+        let container =
+            self.docker.inspect_container(name, None).await.with_context(|| format!("inspecting {name}"))?;
+        let env = container.config.and_then(|c| c.env).unwrap_or_default();
+        // Only names leave this function; values stay in Docker.
+        Ok(values.iter().filter(|(n, v)| env.contains(&format!("{n}={v}"))).map(|(n, _)| n.clone()).collect())
+    }
+
     async fn read_file(&self, name: &str, path: &str) -> anyhow::Result<Vec<u8>> {
         let options = DownloadFromContainerOptionsBuilder::new().path(path).build();
         let chunks: Vec<bytes::Bytes> = self
@@ -724,8 +736,17 @@ impl Runtime for DockerRuntime {
             .filter(|(k, v)| image_labels.get(k) != Some(v))
             .filter(|(k, _)| !change.drop_label_prefixes.iter().any(|p| k.starts_with(p)))
             .collect();
+        if let Some(d) = &change.desired {
+            // The file's labels replace the container's own; nucleoctl's are set over them all the same.
+            labels = d
+                .labels
+                .clone()
+                .into_iter()
+                .filter(|(k, _)| !change.drop_label_prefixes.iter().any(|p| k.starts_with(p)))
+                .collect();
+        }
         labels.extend(change.labels.clone());
-        let body = ContainerCreateBody {
+        let mut body = ContainerCreateBody {
             image,
             hostname,
             domainname: config.domainname,
@@ -746,11 +767,44 @@ impl Runtime for DockerRuntime {
             networking_config,
             ..Default::default()
         };
+        if let Some(d) = &change.desired {
+            apply_definition(d, &mut body, change.network_of.is_some());
+            if let Some(image) = &change.image {
+                body.image = Some(image.clone());
+            }
+            if let Some(stop) = change.stop_timeout_s {
+                body.stop_timeout = Some(stop);
+            }
+        }
         let options = CreateContainerOptionsBuilder::new().name(name).build();
         self.docker
             .create_container(Some(options), body)
             .await
             .with_context(|| format!("creating container {name} from the settings of {from}"))?;
+        Ok(())
+    }
+
+    async fn create_from(
+        &self,
+        service: &crate::spec::Service,
+        network_of: Option<&str>,
+        env: &BTreeMap<String, String>,
+    ) -> anyhow::Result<()> {
+        let mut body = ContainerCreateBody {
+            env: Some(env.iter().map(|(name, value)| format!("{name}={value}")).collect()),
+            labels: Some(service.labels.clone().into_iter().collect()),
+            host_config: Some(HostConfig::default()),
+            ..Default::default()
+        };
+        apply_definition(service, &mut body, network_of.is_some());
+        if let Some(target) = network_of {
+            body.host_config.get_or_insert_with(Default::default).network_mode = Some(format!("container:{target}"));
+        }
+        let options = CreateContainerOptionsBuilder::new().name(&service.name).build();
+        self.docker
+            .create_container(Some(options), body)
+            .await
+            .with_context(|| format!("creating container {} from its definition", service.name))?;
         Ok(())
     }
 
@@ -813,4 +867,124 @@ fn collect(code: i64, logs: Vec<LogOutput>) -> RunOutput {
         }
     }
     out
+}
+
+/// The restart policy a Compose restart value names.
+fn restart_policy(restart: Option<&str>) -> RestartPolicy {
+    let (name, count) = match restart.unwrap_or("no") {
+        "always" => (RestartPolicyNameEnum::ALWAYS, None),
+        "unless-stopped" => (RestartPolicyNameEnum::UNLESS_STOPPED, None),
+        "on-failure" => (RestartPolicyNameEnum::ON_FAILURE, None),
+        other => match other.strip_prefix("on-failure:").and_then(|n| n.parse().ok()) {
+            Some(n) => (RestartPolicyNameEnum::ON_FAILURE, Some(n)),
+            None => (RestartPolicyNameEnum::NO, None),
+        },
+    };
+    RestartPolicy { name: Some(name), maximum_retry_count: count }
+}
+
+/// Writes a definition from a Compose file over a container's settings: every setting the format carries comes from
+/// the file, and the rest stay as they were. The image and the stop timeout are the caller's to settle after.
+fn apply_definition(d: &crate::spec::Service, body: &mut ContainerCreateBody, joins_another: bool) {
+    use crate::spec::VolumeKind;
+    use bollard::models::{DeviceMapping, Mount, MountType};
+    let ns = |s: Option<i64>| s.map(|s| s * 1_000_000_000);
+    body.image = Some(d.image.clone());
+    body.entrypoint = d.entrypoint.clone();
+    body.cmd = d.command.clone();
+    body.user = d.user.clone();
+    body.working_dir = d.working_dir.clone();
+    body.stop_signal = d.stop_signal.clone();
+    if d.stop_grace_seconds.is_some() {
+        body.stop_timeout = d.stop_grace_seconds;
+    }
+    if !joins_another {
+        body.hostname = d.hostname.clone();
+    }
+    body.healthcheck = d.healthcheck.as_ref().map(|h| HealthConfig {
+        test: Some(h.test.clone()),
+        interval: ns(h.interval_seconds),
+        timeout: ns(h.timeout_seconds),
+        retries: h.retries,
+        start_period: ns(h.start_period_seconds),
+        start_interval: ns(h.start_interval_seconds),
+    });
+    let mut bindings: HashMap<String, Option<Vec<PortBinding>>> = HashMap::new();
+    for p in &d.ports {
+        let binding = PortBinding { host_ip: p.host_ip.clone(), host_port: p.published.map(|n| n.to_string()) };
+        bindings
+            .entry(format!("{}/{}", p.target, p.protocol))
+            .or_insert_with(|| Some(vec![]))
+            .get_or_insert_with(Vec::new)
+            .push(binding);
+    }
+    body.exposed_ports = (!bindings.is_empty()).then(|| bindings.keys().cloned().collect());
+    let host = body.host_config.get_or_insert_with(Default::default);
+    host.binds = None;
+    host.tmpfs = None;
+    host.mounts = Some(
+        d.volumes
+            .iter()
+            .map(|v| Mount {
+                target: Some(v.target.clone()),
+                source: (v.kind != VolumeKind::Tmpfs).then(|| v.source.clone()),
+                typ: Some(match v.kind {
+                    VolumeKind::Volume => MountType::VOLUME,
+                    VolumeKind::Bind => MountType::BIND,
+                    VolumeKind::Tmpfs => MountType::TMPFS,
+                }),
+                read_only: v.read_only.then_some(true),
+                ..Default::default()
+            })
+            .collect(),
+    );
+    host.port_bindings = Some(bindings);
+    host.restart_policy = Some(restart_policy(d.restart.as_deref()));
+    host.memory = d.memory_limit;
+    host.memory_reservation = d.memory_reservation;
+    host.nano_cpus = d.cpus.map(|c| (c * 1e9).round() as i64);
+    host.cpu_shares = d.cpu_shares;
+    host.blkio_weight = d.blkio_weight;
+    host.extra_hosts = Some(d.extra_hosts.clone());
+    host.cap_add = Some(d.cap_add.clone());
+    host.cap_drop = Some(d.cap_drop.clone());
+    host.privileged = Some(d.privileged);
+    host.init = d.init;
+    host.shm_size = d.shm_size;
+    host.security_opt = Some(d.security_opt.clone());
+    host.devices = Some(
+        d.devices
+            .iter()
+            .map(|s| {
+                let mut part = s.splitn(3, ':');
+                DeviceMapping {
+                    path_on_host: part.next().map(String::from),
+                    path_in_container: part.next().map(String::from),
+                    cgroup_permissions: Some(part.next().unwrap_or("rwm").to_string()),
+                }
+            })
+            .collect(),
+    );
+    if joins_another {
+        return;
+    }
+    if let Some(mode) = &d.network_mode {
+        host.network_mode = Some(mode.clone());
+        body.networking_config = None;
+    } else if let Some(first) = d.networks.keys().next() {
+        host.network_mode = Some(first.clone());
+        let endpoints = d
+            .networks
+            .iter()
+            .map(|(network, aliases)| {
+                let settings =
+                    EndpointSettings { aliases: (!aliases.is_empty()).then(|| aliases.clone()), ..Default::default() };
+                (network.clone(), settings)
+            })
+            .collect();
+        body.networking_config = Some(NetworkingConfig { endpoints_config: Some(endpoints) });
+    } else {
+        host.network_mode = Some("bridge".into());
+        body.networking_config = None;
+    }
 }

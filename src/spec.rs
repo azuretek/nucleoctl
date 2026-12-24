@@ -492,6 +492,430 @@ pub fn kubernetes(gateway: &Service, sidecars: &[Service]) -> anyhow::Result<Str
     Ok(out)
 }
 
+/// A Compose file as update --spec reads it: the gateway, its sidecars, and the environment values written out in
+/// the file itself rather than as a placeholder.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ComposeSpec {
+    pub gateway: Service,
+    pub sidecars: Vec<Service>,
+    /// For each container by name, the variables the file gives a value of its own.
+    pub literal_env: BTreeMap<String, BTreeMap<String, String>>,
+}
+
+const SERVICE_KEYS: &[&str] = &[
+    "container_name",
+    "image",
+    "entrypoint",
+    "command",
+    "hostname",
+    "user",
+    "working_dir",
+    "environment",
+    "volumes",
+    "ports",
+    "network_mode",
+    "networks",
+    "extra_hosts",
+    "healthcheck",
+    "restart",
+    "stop_signal",
+    "stop_grace_period",
+    "mem_limit",
+    "mem_reservation",
+    "cpus",
+    "cpu_shares",
+    "blkio_config",
+    "shm_size",
+    "init",
+    "privileged",
+    "cap_add",
+    "cap_drop",
+    "devices",
+    "security_opt",
+    "labels",
+];
+
+fn key_list(m: &Mapping) -> Vec<String> {
+    m.keys().map(|k| k.as_str().map_or_else(|| format!("{k:?}"), str::to_string)).collect()
+}
+
+fn refuse_unknown(m: &Mapping, allowed: &[&str], place: &str) -> anyhow::Result<()> {
+    let unknown: Vec<String> = key_list(m).into_iter().filter(|k| !allowed.contains(&k.as_str())).collect();
+    if !unknown.is_empty() {
+        anyhow::bail!(
+            "{place} has {} nucleoctl does not apply: {}",
+            if unknown.len() == 1 { "a key" } else { "keys" },
+            unknown.join(", ")
+        );
+    }
+    Ok(())
+}
+
+fn text(v: &Value, what: &str) -> anyhow::Result<String> {
+    match v {
+        Value::String(s) => Ok(s.clone()),
+        Value::Number(n) => Ok(n.to_string()),
+        Value::Bool(b) => Ok(b.to_string()),
+        _ => anyhow::bail!("{what} must be a single value"),
+    }
+}
+
+fn list(v: &Value, what: &str) -> anyhow::Result<Vec<String>> {
+    match v {
+        Value::Sequence(items) => items.iter().map(|i| text(i, what)).collect(),
+        Value::String(s) => Ok(vec![s.clone()]),
+        _ => anyhow::bail!("{what} must be a list"),
+    }
+}
+
+fn int(v: &Value, what: &str) -> anyhow::Result<i64> {
+    match v {
+        Value::Number(n) => n.as_i64().ok_or_else(|| anyhow::anyhow!("{what} must be a whole number")),
+        Value::String(s) => bytes(s).ok_or_else(|| anyhow::anyhow!("{what} {s:?} is not a number nucleoctl reads")),
+        _ => anyhow::bail!("{what} must be a number"),
+    }
+}
+
+/// A size as Compose writes it: a number of bytes, or one with a b, k, m or g suffix.
+fn bytes(s: &str) -> Option<i64> {
+    let s = s.trim().to_ascii_lowercase();
+    let (digits, unit) = s.split_at(s.find(|c: char| !c.is_ascii_digit()).unwrap_or(s.len()));
+    let n: i64 = digits.parse().ok()?;
+    let factor = match unit.trim_end_matches('b') {
+        "" => 1,
+        "k" => 1 << 10,
+        "m" => 1 << 20,
+        "g" => 1 << 30,
+        _ => return None,
+    };
+    n.checked_mul(factor)
+}
+
+/// A duration as Compose writes it, such as 30s, 1m30s or 2000ms, in whole seconds.
+pub fn duration_seconds(s: &str) -> Option<i64> {
+    let s = s.trim();
+    if let Ok(n) = s.parse::<i64>() {
+        return Some(n);
+    }
+    let (mut total_ms, mut digits) = (0i64, String::new());
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c.is_ascii_digit() {
+            digits.push(c);
+            continue;
+        }
+        let n: i64 = digits.parse().ok()?;
+        digits.clear();
+        let per = match c {
+            'm' if chars.peek() == Some(&'s') => {
+                chars.next();
+                1
+            }
+            'h' => 3_600_000,
+            'm' => 60_000,
+            's' => 1_000,
+            _ => return None,
+        };
+        total_ms += n * per;
+    }
+    if !digits.is_empty() || total_ms % 1000 != 0 {
+        return None;
+    }
+    Some(total_ms / 1000)
+}
+
+fn seconds_of(v: &Value, what: &str) -> anyhow::Result<i64> {
+    match v {
+        Value::Number(n) => n.as_i64().ok_or_else(|| anyhow::anyhow!("{what} must be whole seconds")),
+        Value::String(s) => {
+            duration_seconds(s).ok_or_else(|| anyhow::anyhow!("{what} {s:?} is not a duration in whole seconds"))
+        }
+        _ => anyhow::bail!("{what} must be a duration"),
+    }
+}
+
+fn flag(v: &Value, what: &str) -> anyhow::Result<bool> {
+    v.as_bool().ok_or_else(|| anyhow::anyhow!("{what} must be true or false"))
+}
+
+fn parse_service(key: &str, v: &Value, literal: &mut BTreeMap<String, String>) -> anyhow::Result<Service> {
+    let place = format!("service {key}");
+    let m = v.as_mapping().ok_or_else(|| anyhow::anyhow!("{place} must be a mapping"))?;
+    refuse_unknown(m, SERVICE_KEYS, &place)?;
+    let get = |k: &str| m.get(k);
+    let what = |k: &str| format!("{place}'s {k}");
+    let one = |k: &str| get(k).map(|v| text(v, &what(k))).transpose();
+    let mut s = Service { name: one("container_name")?.unwrap_or_else(|| key.to_string()), ..Default::default() };
+    s.image = one("image")?.ok_or_else(|| anyhow::anyhow!("{place} names no image"))?;
+    s.entrypoint = get("entrypoint").map(|v| list(v, &what("entrypoint"))).transpose()?;
+    s.command = get("command").map(|v| list(v, &what("command"))).transpose()?;
+    s.hostname = one("hostname")?;
+    s.user = one("user")?;
+    s.working_dir = one("working_dir")?;
+    s.stop_signal = one("stop_signal")?;
+    s.restart = one("restart")?;
+    s.stop_grace_seconds = get("stop_grace_period").map(|v| seconds_of(v, &what("stop_grace_period"))).transpose()?;
+    s.memory_limit = get("mem_limit").map(|v| int(v, &what("mem_limit"))).transpose()?;
+    s.memory_reservation = get("mem_reservation").map(|v| int(v, &what("mem_reservation"))).transpose()?;
+    s.cpu_shares = get("cpu_shares").map(|v| int(v, &what("cpu_shares"))).transpose()?;
+    s.shm_size = get("shm_size").map(|v| int(v, &what("shm_size"))).transpose()?;
+    s.cpus = match get("cpus") {
+        None => None,
+        Some(Value::Number(n)) => Some(n.as_f64().ok_or_else(|| anyhow::anyhow!("{} must be a number", what("cpus")))?),
+        Some(Value::String(t)) => Some(t.parse().map_err(|_| anyhow::anyhow!("{} must be a number", what("cpus")))?),
+        Some(_) => anyhow::bail!("{} must be a number", what("cpus")),
+    };
+    s.init = get("init").map(|v| flag(v, &what("init"))).transpose()?;
+    s.privileged = get("privileged").map(|v| flag(v, &what("privileged"))).transpose()?.unwrap_or(false);
+    s.extra_hosts = get("extra_hosts").map(|v| list(v, &what("extra_hosts"))).transpose()?.unwrap_or_default();
+    s.cap_add = get("cap_add").map(|v| list(v, &what("cap_add"))).transpose()?.unwrap_or_default();
+    s.cap_drop = get("cap_drop").map(|v| list(v, &what("cap_drop"))).transpose()?.unwrap_or_default();
+    s.devices = get("devices").map(|v| list(v, &what("devices"))).transpose()?.unwrap_or_default();
+    s.security_opt = get("security_opt").map(|v| list(v, &what("security_opt"))).transpose()?.unwrap_or_default();
+    if let Some(v) = get("blkio_config") {
+        let b = v.as_mapping().ok_or_else(|| anyhow::anyhow!("{} must be a mapping", what("blkio_config")))?;
+        refuse_unknown(b, &["weight"], &what("blkio_config"))?;
+        s.blkio_weight = match b.get("weight") {
+            None => None,
+            Some(w) => Some(
+                u16::try_from(int(w, &what("blkio_config.weight"))?)
+                    .map_err(|_| anyhow::anyhow!("{} is out of range", what("blkio_config.weight")))?,
+            ),
+        };
+    }
+    if let Some(v) = get("labels") {
+        let l = v.as_mapping().ok_or_else(|| anyhow::anyhow!("{} must be a mapping", what("labels")))?;
+        for (k, v) in l {
+            s.labels.insert(text(k, &what("labels"))?, text(v, &what("labels"))?);
+        }
+    }
+    if let Some(v) = get("environment") {
+        let mut entries: Vec<(String, Option<String>)> = vec![];
+        match v {
+            Value::Mapping(e) => {
+                for (k, v) in e {
+                    let value = if v.is_null() { None } else { Some(text(v, &what("environment"))?) };
+                    entries.push((text(k, &what("environment"))?, value));
+                }
+            }
+            Value::Sequence(e) => {
+                for i in e {
+                    let line = text(i, &what("environment"))?;
+                    match line.split_once('=') {
+                        Some((n, v)) => entries.push((n.into(), Some(v.into()))),
+                        None => entries.push((line, None)),
+                    }
+                }
+            }
+            _ => anyhow::bail!("{} must be a mapping or a list", what("environment")),
+        }
+        for (name, value) in entries {
+            if !crate::update::is_env_name(&name) {
+                anyhow::bail!("{place} sets {name:?}, which is not a variable name");
+            }
+            let placeholder = format!("${{{name}}}");
+            match value {
+                Some(v) if v == placeholder => {}
+                Some(v) if v.contains('$') => {
+                    anyhow::bail!("{place}'s {name} is {v:?}; nucleoctl reads only a value of its own or {placeholder}")
+                }
+                Some(v) => {
+                    literal.insert(name.clone(), v);
+                }
+                None => {}
+            }
+            s.environment.push(name);
+        }
+    }
+    if let Some(v) = get("volumes") {
+        for item in v.as_sequence().ok_or_else(|| anyhow::anyhow!("{} must be a list", what("volumes")))? {
+            let e = item.as_mapping().ok_or_else(|| {
+                anyhow::anyhow!("{} entries must be mappings with type, source and target", what("volumes"))
+            })?;
+            refuse_unknown(e, &["type", "source", "target", "read_only"], &what("volumes"))?;
+            let field = |k: &str| e.get(k).map(|t| text(t, k)).transpose();
+            let kind = match field("type")?.as_deref() {
+                Some("volume") => VolumeKind::Volume,
+                Some("bind") => VolumeKind::Bind,
+                Some("tmpfs") => VolumeKind::Tmpfs,
+                other => anyhow::bail!(
+                    "{} has a mount of type {other:?}; nucleoctl applies volume, bind and tmpfs",
+                    what("volumes")
+                ),
+            };
+            s.volumes.push(VolumeEntry {
+                kind,
+                source: field("source")?.unwrap_or_default(),
+                target: field("target")?
+                    .ok_or_else(|| anyhow::anyhow!("{} has a mount with no target", what("volumes")))?,
+                read_only: match e.get("read_only") {
+                    None => false,
+                    Some(b) => flag(b, &what("volumes read_only"))?,
+                },
+            });
+        }
+    }
+    if let Some(v) = get("ports") {
+        for item in v.as_sequence().ok_or_else(|| anyhow::anyhow!("{} must be a list", what("ports")))? {
+            let e = item.as_mapping().ok_or_else(|| {
+                anyhow::anyhow!(
+                    "{} entries must be mappings with target, published, host_ip and protocol",
+                    what("ports")
+                )
+            })?;
+            refuse_unknown(e, &["target", "published", "host_ip", "protocol"], &what("ports"))?;
+            let port = |k: &str| -> anyhow::Result<Option<u16>> {
+                match e.get(k) {
+                    None => Ok(None),
+                    Some(p) => Ok(Some(
+                        u16::try_from(int(p, k)?)
+                            .map_err(|_| anyhow::anyhow!("{} {k} is out of range", what("ports")))?,
+                    )),
+                }
+            };
+            s.ports.push(PortEntry {
+                target: port("target")?
+                    .ok_or_else(|| anyhow::anyhow!("{} has a port with no target", what("ports")))?,
+                published: port("published")?,
+                host_ip: e.get("host_ip").map(|t| text(t, "host_ip")).transpose()?,
+                protocol: e.get("protocol").map(|t| text(t, "protocol")).transpose()?.unwrap_or_else(|| "tcp".into()),
+            });
+        }
+        s.ports.sort_by_key(|p| (p.target, p.published));
+    }
+    match one("network_mode")?.as_deref() {
+        None => {}
+        Some("service:gateway") => s.shares_gateway_network = true,
+        Some(m @ ("host" | "none")) => s.network_mode = Some(m.into()),
+        Some(other) => anyhow::bail!(
+            "{place}'s network_mode {other:?} is not one nucleoctl applies; use service:gateway, host or none"
+        ),
+    }
+    if let Some(v) = get("networks") {
+        match v {
+            Value::Mapping(n) => {
+                for (k, v) in n {
+                    let aliases = match v {
+                        Value::Null => vec![],
+                        Value::Mapping(e) => {
+                            refuse_unknown(e, &["aliases"], &what("networks"))?;
+                            e.get("aliases").map(|a| list(a, "aliases")).transpose()?.unwrap_or_default()
+                        }
+                        _ => anyhow::bail!("{} entries must be mappings", what("networks")),
+                    };
+                    s.networks.insert(text(k, &what("networks"))?, aliases);
+                }
+            }
+            Value::Sequence(n) => {
+                for k in n {
+                    s.networks.insert(text(k, &what("networks"))?, vec![]);
+                }
+            }
+            _ => anyhow::bail!("{} must be a mapping or a list", what("networks")),
+        }
+    }
+    if let Some(v) = get("healthcheck") {
+        let h = v.as_mapping().ok_or_else(|| anyhow::anyhow!("{} must be a mapping", what("healthcheck")))?;
+        refuse_unknown(
+            h,
+            &["test", "interval", "timeout", "retries", "start_period", "start_interval"],
+            &what("healthcheck"),
+        )?;
+        let secs = |k: &str| h.get(k).map(|d| seconds_of(d, &format!("{}.{k}", what("healthcheck")))).transpose();
+        s.healthcheck = Some(Health {
+            test: h
+                .get("test")
+                .map(|t| list(t, "test"))
+                .transpose()?
+                .ok_or_else(|| anyhow::anyhow!("{} has no test", what("healthcheck")))?,
+            interval_seconds: secs("interval")?,
+            timeout_seconds: secs("timeout")?,
+            retries: h.get("retries").map(|r| int(r, "retries")).transpose()?,
+            start_period_seconds: secs("start_period")?,
+            start_interval_seconds: secs("start_interval")?,
+        });
+    }
+    if s.shares_gateway_network && (!s.networks.is_empty() || !s.ports.is_empty()) {
+        anyhow::bail!("{place} runs in the gateway's network, so it takes no networks or ports of its own");
+    }
+    Ok(s)
+}
+
+/// Reads a Compose file in the format nucleoctl spec writes. A key nucleoctl does not apply is refused by name,
+/// never ignored, and every service but the gateway must run in the gateway's network.
+pub fn parse_compose(yaml: &str) -> anyhow::Result<ComposeSpec> {
+    let doc: Value = serde_yaml_ng::from_str(yaml).map_err(|e| anyhow::anyhow!("the file is not YAML: {e}"))?;
+    let top = doc.as_mapping().ok_or_else(|| anyhow::anyhow!("the file must be a Compose mapping"))?;
+    refuse_unknown(top, &["services", "volumes", "networks"], "the file")?;
+    for section in ["volumes", "networks"] {
+        if let Some(Value::Mapping(entries)) = top.get(section) {
+            for (k, v) in entries {
+                let name = text(k, section)?;
+                let e = v.as_mapping().ok_or_else(|| anyhow::anyhow!("{section} {name} must be a mapping"))?;
+                refuse_unknown(e, &["external", "name"], &format!("{section} {name}"))?;
+                if e.get("external").and_then(Value::as_bool) != Some(true) {
+                    anyhow::bail!("{section} {name} must be external: nucleoctl uses the existing ones and makes none");
+                }
+            }
+        }
+    }
+    let services =
+        top.get("services").and_then(Value::as_mapping).ok_or_else(|| anyhow::anyhow!("the file has no services"))?;
+    let mut spec = ComposeSpec::default();
+    let mut found_gateway = false;
+    for (k, v) in services {
+        let key = text(k, "service name")?;
+        let mut literal = BTreeMap::new();
+        let service = parse_service(&key, v, &mut literal)?;
+        if !literal.is_empty() {
+            spec.literal_env.insert(service.name.clone(), literal);
+        }
+        if key == "gateway" {
+            if service.shares_gateway_network {
+                anyhow::bail!("the gateway service cannot run in its own network");
+            }
+            spec.gateway = service;
+            found_gateway = true;
+        } else if service.shares_gateway_network {
+            spec.sidecars.push(service);
+        } else {
+            anyhow::bail!(
+                "service {key} must set network_mode: service:gateway; nucleoctl manages only containers in the gateway's network"
+            );
+        }
+    }
+    if !found_gateway {
+        anyhow::bail!("the file has no gateway service");
+    }
+    Ok(spec)
+}
+
+/// The settings that differ between a running container and its definition in a file, by the name the file uses.
+/// The environment and the image are compared elsewhere, and nucleoctl's own labels are its to set.
+pub fn differences(running: &Service, desired: &Service) -> Vec<&'static str> {
+    let own = |l: &BTreeMap<String, String>| -> BTreeMap<String, String> {
+        l.iter().filter(|(k, _)| !k.starts_with("nucleoctl.")).map(|(k, v)| (k.clone(), v.clone())).collect()
+    };
+    let mut out = vec![];
+    macro_rules! compare {
+        ($($field:ident => $name:literal),* $(,)?) => { $( if running.$field != desired.$field { out.push($name); } )* };
+    }
+    compare!(
+        entrypoint => "entrypoint", command => "command", hostname => "hostname", user => "user",
+        working_dir => "working_dir", volumes => "volumes", ports => "ports", networks => "networks",
+        network_mode => "network_mode", extra_hosts => "extra_hosts", healthcheck => "healthcheck",
+        restart => "restart", stop_signal => "stop_signal", stop_grace_seconds => "stop_grace_period",
+        memory_limit => "mem_limit", memory_reservation => "mem_reservation", cpus => "cpus",
+        cpu_shares => "cpu_shares", blkio_weight => "blkio_config", shm_size => "shm_size", init => "init",
+        privileged => "privileged", cap_add => "cap_add", cap_drop => "cap_drop", devices => "devices",
+        security_opt => "security_opt",
+    );
+    if own(&running.labels) != own(&desired.labels) {
+        out.push("labels");
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -609,6 +1033,52 @@ mod tests {
             k8s.contains("no equivalent for nucleo-gateway's cpu_shares, blkio weight, health check start_interval"),
             "{k8s}"
         );
+    }
+
+    #[test]
+    fn a_written_compose_file_reads_back_to_the_same_definitions() {
+        let (gw, proxy) = (gateway(), proxy());
+        let spec = parse_compose(&compose(&gw, std::slice::from_ref(&proxy)).unwrap()).unwrap();
+        let strip = |s: &Service| Service { unexpressed: vec![], ..s.clone() };
+        assert_eq!(spec.gateway, strip(&gw));
+        assert_eq!(spec.sidecars, vec![strip(&proxy)]);
+        assert!(spec.literal_env.is_empty(), "a written file holds no value");
+        assert!(differences(&gw, &spec.gateway).is_empty());
+    }
+
+    #[test]
+    fn reads_values_of_its_own_and_refuses_what_it_does_not_apply() {
+        let base = "services:\n  gateway:\n    image: example/gw:1\n";
+        let spec = parse_compose(&format!(
+            "{base}    environment:\n      LOG_LEVEL: debug\n      API_KEY: ${{API_KEY}}\n    ports:\n    - target: 80\n      published: '8080'\n"
+        ))
+        .unwrap();
+        assert_eq!(spec.literal_env["gateway"]["LOG_LEVEL"], "debug");
+        assert!(!spec.literal_env["gateway"].contains_key("API_KEY"));
+        assert_eq!(spec.gateway.environment, ["LOG_LEVEL", "API_KEY"]);
+        assert_eq!(spec.gateway.ports[0].published, Some(8080));
+        let err = |extra: &str| parse_compose(&format!("{base}{extra}")).unwrap_err().to_string();
+        assert!(
+            err("    deploy: {}\n").contains("a key nucleoctl does not apply: deploy"),
+            "{}",
+            err("    deploy: {}\n")
+        );
+        assert!(err("    environment:\n      A: ${A:-x}\n").contains("nucleoctl reads only a value of its own"));
+        assert!(err("  tool:\n    image: example/tool:1\n").contains("must set network_mode: service:gateway"));
+        let none = parse_compose("services:\n  tool:\n    image: x\n    network_mode: service:gateway\n").unwrap_err();
+        assert!(none.to_string().contains("no gateway service"));
+        assert_eq!(duration_seconds("1m30s"), Some(90));
+        assert_eq!(duration_seconds("2000ms"), Some(2));
+        assert_eq!(duration_seconds("1500ms"), None);
+    }
+
+    #[test]
+    fn names_each_setting_a_file_changes() {
+        let mut changed = gateway();
+        changed.memory_limit = Some(1 << 30);
+        changed.ports[0].published = Some(18790);
+        changed.labels.insert("nucleoctl.channel".into(), "dev".into());
+        assert_eq!(differences(&gateway(), &changed), ["ports", "mem_limit"]);
     }
 
     #[test]

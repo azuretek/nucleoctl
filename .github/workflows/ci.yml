@@ -284,6 +284,32 @@ jobs:
           at "$OLDER"
           [ "$(inside 'printf %s "$EXAMPLE_SECRET"')" = carried-over ] || { echo "rollback did not return the old environment" >&2; exit 1; }
           reaches
+          # Apply a Compose file: export the setup, raise a limit and add a sidecar with a value of its own, apply it,
+          # check a second apply finds nothing to change, and roll back, which removes the sidecar the update created.
+          spec="$RUNNER_TEMP/spec.yaml"
+          "$NUCLEOCTL" spec > "$spec"
+          ! grep -q -e carried-over -e 'nucleoctl\.' -e OPENCLAW_STOP_TIMEOUT_MS "$spec" || { echo "the export shows a value or nucleoctl's own settings" >&2; exit 1; }
+          sed -i 's/^    mem_reservation: 268435456$/    mem_reservation: 536870912/' "$spec"
+          grep -q '^    mem_reservation: 536870912$' "$spec" || { echo "the export has no mem_reservation to raise" >&2; exit 1; }
+          awk '1; /^services:$/ { print "  watcher:\n    container_name: watcher\n    image: busybox:1.37\n    command: [\"sh\", \"-c\", \"while true; do sleep 5; done\"]\n    network_mode: service:gateway\n    environment:\n      TOKEN: abc" }' "$spec" > "$spec.new" && mv "$spec.new" "$spec"
+          plan=$("$NUCLEOCTL" update --adopt --no-state-backup --spec "$spec")
+          grep -q 'the file changes its mem_reservation' <<< "$plan" && grep -q 'Create watcher from the file' <<< "$plan" && grep -q 'removing watcher' <<< "$plan" \
+            || { echo "$plan" >&2; exit 1; }
+          "$NUCLEOCTL" update --adopt --no-state-backup --spec "$spec" --health-deadline 600 --apply
+          at "$OLDER"
+          [ "$(docker inspect -f '{{.HostConfig.MemoryReservation}}' nucleo-gateway)" = 536870912 ] || { echo "the file's limit was not applied" >&2; exit 1; }
+          [ "$(docker inspect -f '{{.State.Running}} {{.HostConfig.NetworkMode}}' watcher)" = "true container:$(docker inspect -f '{{.Id}}' nucleo-gateway)" ] \
+            || { echo "the new sidecar is not running in the gateway's network" >&2; exit 1; }
+          [ "$(docker exec watcher printenv TOKEN)" = abc ] || { echo "the sidecar's value was not set" >&2; exit 1; }
+          [ "$(inside 'printf %s "$EXAMPLE_SECRET"')" = carried-over ] || { echo "a value the file names as \${NAME} was not kept" >&2; exit 1; }
+          reaches
+          if out=$("$NUCLEOCTL" update --no-state-backup --spec "$spec" 2>&1); then echo "the same file applied twice planned a change: $out" >&2; exit 1; fi
+          grep -q 'matches the file' <<< "$out" || { echo "$out" >&2; exit 1; }
+          "$NUCLEOCTL" rollback --health-deadline 600 --apply
+          at "$OLDER"
+          ! docker inspect watcher > /dev/null 2>&1 || { echo "rollback left the sidecar the update created" >&2; exit 1; }
+          [ "$(docker inspect -f '{{.HostConfig.MemoryReservation}}' nucleo-gateway)" = 268435456 ] || { echo "rollback did not return the old limit" >&2; exit 1; }
+          reaches
           # Detached: the run outlives its caller, holds the run lock, and records how it ended.
           export NUCLEOCTL_STATE_DIR="$RUNNER_TEMP/nucleoctl"
           run_of() { sed -n 's/^Started detached run \(.*\)\.$/\1/p' <<< "$1"; }

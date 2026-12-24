@@ -59,6 +59,8 @@ pub struct UpdateOptions {
     pub channel: Option<crate::release::Channel>,
     /// The new container's stop timeout in seconds; the old container's when `None`.
     pub stop_timeout_s: Option<i64>,
+    /// A Compose file whose gateway section and sidecars the update applies.
+    pub spec: Option<crate::spec::ComposeSpec>,
 }
 
 /// The stop timeout a new container gets: the one asked for, else the old container's, else the runtime's default.
@@ -97,6 +99,220 @@ pub fn parse_env(text: &str) -> anyhow::Result<BTreeMap<String, String>> {
 }
 
 /// An install checked and ready to update.
+/// The label on a gateway an update from a Compose file made, naming the sidecars that update created, so a
+/// rollback removes them.
+pub const LABEL_SPEC_CREATED: &str = "nucleoctl.spec-created";
+
+#[derive(Debug, Clone, PartialEq)]
+enum SidecarAction {
+    Create,
+    /// Recreate from the file, naming the settings that change.
+    Recreate(Vec<&'static str>),
+    Keep,
+}
+
+#[derive(Debug, Clone)]
+struct SidecarPlan {
+    service: crate::spec::Service,
+    action: SidecarAction,
+    env: BTreeMap<String, String>,
+    unset: Vec<String>,
+}
+
+/// What an update from a Compose file changes beyond the image and the stop timeout.
+#[derive(Debug, Clone, Default)]
+pub struct SpecPlan {
+    gateway: crate::spec::Service,
+    changes: Vec<&'static str>,
+    env: BTreeMap<String, String>,
+    unset: Vec<String>,
+    sidecars: Vec<SidecarPlan>,
+}
+
+impl SpecPlan {
+    fn changes_anything(&self) -> bool {
+        !self.changes.is_empty()
+            || !self.env.is_empty()
+            || !self.unset.is_empty()
+            || self.sidecars.iter().any(|s| s.action != SidecarAction::Keep)
+    }
+
+    fn created(&self) -> Vec<String> {
+        self.sidecars.iter().filter(|s| s.action == SidecarAction::Create).map(|s| s.service.name.clone()).collect()
+    }
+}
+
+/// Settles a container's environment against its definition in a file: a value written in the file is set, one
+/// given by --env-file is set, a variable the container sets already keeps its value, and one it sets that the file
+/// leaves out is unset. A variable with no value anywhere is refused.
+async fn resolve_env<R: Runtime>(
+    runtime: &R,
+    container: &str,
+    exists: bool,
+    desired: &crate::spec::Service,
+    literal: Option<&BTreeMap<String, String>>,
+    from_file: &BTreeMap<String, String>,
+) -> anyhow::Result<(BTreeMap<String, String>, Vec<String>)> {
+    let running: Vec<String> = if exists {
+        runtime
+            .env_names(container)
+            .await?
+            .into_iter()
+            .filter(|e| !e.from_image && e.name != STOP_TIMEOUT_ENV)
+            .map(|e| e.name)
+            .collect()
+    } else {
+        vec![]
+    };
+    let mut set = BTreeMap::new();
+    for name in desired.environment.iter().filter(|n| n.as_str() != STOP_TIMEOUT_ENV) {
+        if let Some(value) = literal.and_then(|l| l.get(name)) {
+            set.insert(name.clone(), value.clone());
+        } else if let Some(value) = from_file.get(name) {
+            set.insert(name.clone(), value.clone());
+        } else if !running.contains(name) {
+            bail!(
+                "{container}'s {name} has no value: the file writes none, --env-file sets none, and {container} does \
+                 not set it now"
+            );
+        }
+    }
+    // A value the container already has is no change, so a file applied twice recreates nothing the second time.
+    if exists {
+        for name in runtime.env_matching(container, &set).await? {
+            set.remove(&name);
+        }
+    }
+    let unset = running.into_iter().filter(|n| !desired.environment.contains(n)).collect();
+    Ok((set, unset))
+}
+
+/// The values --env-file gives for the variables a service lists.
+fn env_for(options: &UpdateOptions, service: &crate::spec::Service) -> BTreeMap<String, String> {
+    options.env.iter().filter(|(k, _)| service.environment.contains(k)).map(|(k, v)| (k.clone(), v.clone())).collect()
+}
+
+/// Compares a Compose file with the gateway and the containers in its network, and works out what applying it
+/// changes. A container in the gateway's network that the file leaves out is refused, never removed.
+async fn plan_spec<R: Runtime>(
+    runtime: &R,
+    gateway: &str,
+    spec: &crate::spec::ComposeSpec,
+    options: &UpdateOptions,
+) -> anyhow::Result<SpecPlan> {
+    if spec.gateway.name != gateway {
+        bail!(
+            "the file's gateway is {} but the gateway being updated is {gateway}; set container_name: {gateway}",
+            spec.gateway.name
+        );
+    }
+    for name in options.env.keys() {
+        if !spec.gateway.environment.contains(name) && !spec.sidecars.iter().any(|s| s.environment.contains(name)) {
+            bail!("--env-file sets {name}, which no service in the file lists in its environment");
+        }
+    }
+    let running = runtime.definition(gateway).await?;
+    // The stop timeout is set and planned on its own, as --stop-timeout is.
+    let changes =
+        crate::spec::differences(&running, &spec.gateway).into_iter().filter(|c| *c != "stop_grace_period").collect();
+    let (env, unset) = resolve_env(
+        runtime,
+        gateway,
+        true,
+        &spec.gateway,
+        spec.literal_env.get(gateway),
+        &env_for(options, &spec.gateway),
+    )
+    .await?;
+    let extra: Vec<String> =
+        sharing(runtime, gateway).await?.into_iter().filter(|c| !spec.sidecars.iter().any(|s| &s.name == c)).collect();
+    if !extra.is_empty() {
+        let (verb, it) = if extra.len() == 1 { ("runs", "it") } else { ("run", "them") };
+        bail!(
+            "{} {verb} in {gateway}'s network but the file does not list {it}; add {it} to the file, or remove {it} \
+             yourself",
+            extra.join(", ")
+        );
+    }
+    let mut sidecars = vec![];
+    for s in &spec.sidecars {
+        let exists = runtime.container(&s.name).await?.is_some();
+        let (env, unset) =
+            resolve_env(runtime, &s.name, exists, s, spec.literal_env.get(&s.name), &env_for(options, s)).await?;
+        let action = if exists {
+            let running = runtime.definition(&s.name).await?;
+            let mut changes = crate::spec::differences(&running, s);
+            if running.image != s.image {
+                changes.insert(0, "image");
+            }
+            if changes.is_empty() && env.is_empty() && unset.is_empty() {
+                SidecarAction::Keep
+            } else {
+                SidecarAction::Recreate(changes)
+            }
+        } else {
+            SidecarAction::Create
+        };
+        sidecars.push(SidecarPlan { service: s.clone(), action, env, unset });
+    }
+    Ok(SpecPlan { gateway: spec.gateway.clone(), changes, env, unset, sidecars })
+}
+
+/// Brings the sidecars a file declares into the gateway's network: a new one is created, a changed one is recreated
+/// with its old copy kept for rollback, and an unchanged one is recreated as it is so it joins the new gateway.
+async fn rejoin_spec<R: Runtime>(
+    runtime: &R,
+    spec: &SpecPlan,
+    gateway: &str,
+    deadline: Duration,
+    say: &mut dyn FnMut(&str),
+) -> anyhow::Result<()> {
+    for sidecar in &spec.sidecars {
+        let name = &sidecar.service.name;
+        let kept = previous(name);
+        match &sidecar.action {
+            SidecarAction::Keep => {
+                say(&format!("Recreating {name} to join {gateway}'s network"));
+                rejoin_one(runtime, name, gateway).await?;
+            }
+            SidecarAction::Recreate(_) => {
+                say(&format!("Recreating {name} from the file, keeping the old one as {kept}"));
+                if runtime.container(name).await?.is_some() {
+                    if runtime.container(&kept).await?.is_some() {
+                        runtime.remove_container(&kept).await?;
+                    }
+                    if runtime.container(name).await?.is_some_and(|c| c.state == "running") {
+                        runtime.stop(name).await?;
+                    }
+                    runtime.rename(name, &kept).await?;
+                }
+                let change = Recreate {
+                    image: Some(sidecar.service.image.clone()),
+                    network_of: Some(gateway.into()),
+                    env: sidecar.env.clone(),
+                    unset: sidecar.unset.clone(),
+                    desired: Some(sidecar.service.clone()),
+                    ..Default::default()
+                };
+                runtime.recreate(&kept, name, &change).await?;
+                runtime.start(name).await?;
+            }
+            SidecarAction::Create => {
+                say(&format!("Creating {name} from the file in {gateway}'s network"));
+                if runtime.container(name).await?.is_none() {
+                    runtime.create_from(&sidecar.service, Some(gateway), &sidecar.env).await?;
+                }
+                runtime.start(name).await?;
+            }
+        }
+    }
+    for sidecar in &spec.sidecars {
+        say(&format!("Checking that {} stays running", sidecar.service.name));
+        sidecar_up(runtime, &sidecar.service.name, deadline).await?;
+    }
+    Ok(())
+}
+
 pub struct Prepared {
     detail: ContainerDetail,
     /// The state volume to copy, or `None` when no copy is taken.
@@ -109,6 +325,7 @@ pub struct Prepared {
     /// The image is on this engine already, whether it came from a registry or not.
     present: bool,
     sharing: Vec<String>,
+    spec: Option<SpecPlan>,
 }
 
 #[derive(Debug)]
@@ -235,13 +452,22 @@ pub async fn prepare<R: Runtime>(runtime: &R, options: &UpdateOptions) -> anyhow
             Some(_) => {}
         }
     }
+    let spec = match &options.spec {
+        Some(file) => Some(plan_spec(runtime, &detail.name, file, options).await?),
+        None => None,
+    };
+    let spec_changes = spec.as_ref().is_some_and(SpecPlan::changes_anything);
     // A new stop timeout is a change of its own, so the same image is recreated for it.
     let new_stop = options.stop_timeout_s.is_some_and(|t| detail.stop_timeout_s != Some(t));
     if (detail.image == options.image || (current.is_some() && current == target))
         && options.env.is_empty()
         && options.unset.is_empty()
         && !new_stop
+        && !spec_changes
     {
+        if spec.is_some() {
+            bail!("{} already runs {} and matches the file", detail.name, options.image);
+        }
         bail!("{} already runs {}; pass --env-file or a new --stop-timeout to recreate it", detail.name, options.image);
     }
     if let (Some(from), Some(to)) = (current.as_deref().and_then(order), target.as_deref().and_then(order))
@@ -261,7 +487,7 @@ pub async fn prepare<R: Runtime>(runtime: &R, options: &UpdateOptions) -> anyhow
             None => false,
         };
     let sharing = sharing(runtime, &detail.name).await?;
-    Ok(Prepared { detail, state, current, target, keeps_old_generation, local, present, sharing })
+    Ok(Prepared { detail, state, current, target, keeps_old_generation, local, present, sharing, spec })
 }
 
 pub fn plan_update(prepared: &Prepared, options: &UpdateOptions) -> Vec<String> {
@@ -317,6 +543,20 @@ pub fn plan_update(prepared: &Prepared, options: &UpdateOptions) -> Vec<String> 
         _ => format!(", the same stop timeout of {stop} s"),
     });
     create.push_str(&format!(", and {STOP_TIMEOUT_ENV}={} so the gateway sizes its shutdown to it", stop * 1000));
+    if let Some(spec) = &prepared.spec {
+        create.push_str(&if spec.changes.is_empty() {
+            "; the file's gateway settings match these".to_string()
+        } else {
+            format!("; the file changes its {}", spec.changes.join(", "))
+        });
+        if !spec.env.is_empty() {
+            let names: Vec<&str> = spec.env.keys().map(String::as_str).collect();
+            create.push_str(&format!(", sets {}", names.join(", ")));
+        }
+        if !spec.unset.is_empty() {
+            create.push_str(&format!(", leaves out {}", spec.unset.join(", ")));
+        }
+    }
     if !is_managed(&prepared.detail) {
         create.push_str("; it is labelled as nucleoctl's, without the Docker Compose labels of the old one");
     }
@@ -325,7 +565,20 @@ pub fn plan_update(prepared: &Prepared, options: &UpdateOptions) -> Vec<String> 
         "Start it, wait up to {} minutes for its health check, then check its version and that it answers",
         options.health_deadline.as_secs().div_ceil(60)
     ));
-    if !prepared.sharing.is_empty() {
+    if let Some(spec) = &prepared.spec {
+        for sidecar in &spec.sidecars {
+            let s = &sidecar.service.name;
+            steps.push(match &sidecar.action {
+                SidecarAction::Create => format!("Create {s} from the file in {name}'s network and check it stays running"),
+                SidecarAction::Recreate(changes) => format!(
+                    "Recreate {s} from the file ({}), keeping the old one as {} for rollback, and check it stays running",
+                    if changes.is_empty() { "its environment".to_string() } else { changes.join(", ") },
+                    previous(s)
+                ),
+                SidecarAction::Keep => format!("Recreate {s} as it is so it joins the new container, and check it stays running"),
+            });
+        }
+    } else if !prepared.sharing.is_empty() {
         steps.push(format!(
             "Recreate {}, which {} in {name}'s network, so {} the new container, and check {} running",
             prepared.sharing.join(", "),
@@ -334,11 +587,15 @@ pub fn plan_update(prepared: &Prepared, options: &UpdateOptions) -> Vec<String> 
             if prepared.sharing.len() == 1 { "it stays" } else { "they stay" }
         ));
     }
-    steps.push(if options.auto_rollback {
+    let mut rollback: String = if options.auto_rollback {
         "If it fails, roll back by itself: the old container and the state as it was before the update".into()
     } else {
         "If it fails, leave it for inspection; nucleoctl rollback returns to the old container and state".into()
-    });
+    };
+    if let Some(created) = prepared.spec.as_ref().map(SpecPlan::created).filter(|c| !c.is_empty()) {
+        rollback.push_str(&format!(", removing {}", created.join(", ")));
+    }
+    steps.push(rollback);
     steps
 }
 
@@ -369,6 +626,18 @@ pub async fn apply_update<R: Runtime>(
             && runtime.volume_exists(&previous(&state.name)).await?
         {
             runtime.remove_volume(&previous(&state.name)).await?;
+        }
+        for sidecar in &prepared.sharing {
+            if runtime.container(&previous(sidecar)).await?.is_some() {
+                runtime.remove_container(&previous(sidecar)).await?;
+            }
+        }
+    }
+    // New sidecar images are fetched while the gateway still runs, so none of that is downtime.
+    for sidecar in prepared.spec.iter().flat_map(|s| &s.sidecars) {
+        if sidecar.action != SidecarAction::Keep && runtime.local_image(&sidecar.service.image).await?.is_none() {
+            say(&format!("Pulling {}", sidecar.service.image));
+            runtime.pull(&sidecar.service.image, &mut |line| say(&format!("  {line}"))).await?;
         }
     }
     // From here the gateway is down, so a failure goes back to the old container.
@@ -420,7 +689,10 @@ async fn swap<R: Runtime>(
     runtime.rename(name, &previous(name)).await?;
     say(&format!("Creating and starting {name} from {}", options.image));
     let stop = stop_timeout_of(options, &prepared.detail);
-    let mut env = options.env.clone();
+    let (mut env, unset) = match &prepared.spec {
+        Some(spec) => (spec.env.clone(), [spec.unset.clone(), options.unset.clone()].concat()),
+        None => (options.env.clone(), options.unset.clone()),
+    };
     env.insert(STOP_TIMEOUT_ENV.into(), (stop * 1000).to_string());
     let change = Recreate {
         image: Some(options.image.clone()),
@@ -429,13 +701,18 @@ async fn swap<R: Runtime>(
             if let Some(channel) = options.channel {
                 labels.insert(crate::release::LABEL_CHANNEL.into(), channel.to_string());
             }
+            if let Some(created) = prepared.spec.as_ref().map(SpecPlan::created).filter(|c| !c.is_empty()) {
+                labels.insert(LABEL_SPEC_CREATED.into(), created.join(","));
+            }
             labels
         },
-        drop_label_prefixes: vec![COMPOSE_LABELS.into()],
+        // What the last update created from a file is that update's to undo, never a later one's.
+        drop_label_prefixes: vec![COMPOSE_LABELS.into(), LABEL_SPEC_CREATED.into()],
         network_of: None,
         env,
-        unset: options.unset.clone(),
+        unset,
         stop_timeout_s: Some(stop),
+        desired: prepared.spec.as_ref().map(|s| s.gateway.clone()),
     };
     runtime.recreate(&previous(name), name, &change).await?;
     runtime.start(name).await?;
@@ -447,7 +724,10 @@ async fn swap<R: Runtime>(
         bail!("{name} is healthy but reports version {}", version.map(String::as_str).unwrap_or("none"));
     }
     answers(runtime, name).await?;
-    rejoin(runtime, &prepared.sharing, name, options.health_deadline, say).await
+    match &prepared.spec {
+        Some(spec) => rejoin_spec(runtime, spec, name, options.health_deadline, say).await,
+        None => rejoin(runtime, &prepared.sharing, name, options.health_deadline, say).await,
+    }
 }
 
 /// Recreates each container that ran in a gateway's network namespace so it joins the one running now, then checks
@@ -461,26 +741,32 @@ async fn rejoin<R: Runtime>(
 ) -> anyhow::Result<()> {
     for container in sharing {
         say(&format!("Recreating {container} to join {gateway}'s network"));
-        let kept = previous(container);
-        match (runtime.container(container).await?.is_some(), runtime.container(&kept).await?.is_some()) {
-            // Left from an interrupted run: the new one was made, so the old copy only needs removing.
-            (true, true) => runtime.remove_container(&kept).await?,
-            (true, false) => runtime.rename(container, &kept).await?,
-            (false, true) => {}
-            (false, false) => bail!("{container} disappeared"),
-        }
-        if runtime.container(container).await?.is_none() {
-            let change = Recreate { network_of: Some(gateway.into()), ..Default::default() };
-            runtime.recreate(&kept, container, &change).await?;
-        }
-        runtime.start(container).await?;
-        if runtime.container(&kept).await?.is_some() {
-            runtime.remove_container(&kept).await?;
-        }
+        rejoin_one(runtime, container, gateway).await?;
     }
     for container in sharing {
         say(&format!("Checking that {container} stays running"));
         sidecar_up(runtime, container, deadline).await?;
+    }
+    Ok(())
+}
+
+/// Recreates one container as it is, in the network of the gateway running now.
+async fn rejoin_one<R: Runtime>(runtime: &R, container: &str, gateway: &str) -> anyhow::Result<()> {
+    let kept = previous(container);
+    match (runtime.container(container).await?.is_some(), runtime.container(&kept).await?.is_some()) {
+        // Left from an interrupted run: the new one was made, so the old copy only needs removing.
+        (true, true) => runtime.remove_container(&kept).await?,
+        (true, false) => runtime.rename(container, &kept).await?,
+        (false, true) => {}
+        (false, false) => bail!("{container} disappeared"),
+    }
+    if runtime.container(container).await?.is_none() {
+        let change = Recreate { network_of: Some(gateway.into()), ..Default::default() };
+        runtime.recreate(&kept, container, &change).await?;
+    }
+    runtime.start(container).await?;
+    if runtime.container(&kept).await?.is_some() {
+        runtime.remove_container(&kept).await?;
     }
     Ok(())
 }
@@ -619,6 +905,18 @@ pub struct RollbackPlan {
     previous: ContainerDetail,
     state: Option<VolumeMount>,
     sharing: Vec<String>,
+    /// Sidecars the last update created from a file, which a rollback removes.
+    created: Vec<String>,
+    /// Sidecars the last update changed from a file, which a rollback puts back from their kept copies.
+    restored: Vec<String>,
+}
+
+/// The sidecars the update that made a gateway created from a file, from its label.
+fn created_by(detail: Option<&ContainerDetail>) -> Vec<String> {
+    detail
+        .and_then(|c| c.labels.get(LABEL_SPEC_CREATED))
+        .map(|l| l.split(',').filter(|s| !s.is_empty()).map(String::from).collect())
+        .unwrap_or_default()
 }
 
 pub async fn prepare_rollback<R: Runtime>(runtime: &R, container: Option<&str>) -> anyhow::Result<RollbackPlan> {
@@ -632,8 +930,15 @@ pub async fn prepare_rollback<R: Runtime>(runtime: &R, container: Option<&str>) 
         bail!("neither {name} nor {} was made by nucleoctl, so nucleoctl will not change them", previous.name);
     }
     let state = state_of(&previous);
-    let sharing = sharing(runtime, &name).await?;
-    Ok(RollbackPlan { name, previous, state, sharing })
+    let created = created_by(current.as_ref());
+    let sharing: Vec<String> = sharing(runtime, &name).await?.into_iter().filter(|s| !created.contains(s)).collect();
+    let mut restored = vec![];
+    for s in &sharing {
+        if runtime.container(&self::previous(s)).await?.is_some() {
+            restored.push(s.clone());
+        }
+    }
+    Ok(RollbackPlan { name, previous, state, sharing, created, restored })
 }
 
 pub fn plan_rollback(plan: &RollbackPlan) -> Vec<String> {
@@ -654,6 +959,12 @@ pub fn plan_rollback(plan: &RollbackPlan) -> Vec<String> {
     if !plan.sharing.is_empty() {
         let (verb, joins) = if plan.sharing.len() == 1 { ("runs", "it joins") } else { ("run", "they join") };
         steps.push(format!("Recreate {}, which {verb} in its network, so {joins} it", plan.sharing.join(", ")));
+    }
+    for s in &plan.created {
+        steps.push(format!("Remove {s}, which the last update created from a file"));
+    }
+    for s in &plan.restored {
+        steps.push(format!("Put {s} back from {}, as it was before that update", previous(s)));
     }
     steps
 }
@@ -692,6 +1003,26 @@ async fn restore<R: Runtime>(
     for container in &sharing {
         if runtime.container(container).await?.is_some_and(|c| c.state == "running") {
             runtime.stop(container).await?;
+        }
+    }
+    // What an update from a file did to the sidecars is undone first: those it created go, and those it changed
+    // are put back from their kept copies.
+    let created = created_by(runtime.container(name).await?.as_ref());
+    for container in &created {
+        if runtime.container(container).await?.is_some() {
+            say(&format!("Removing {container}, which the update created"));
+            runtime.remove_container(container).await?;
+        }
+    }
+    let sharing: Vec<String> = sharing.into_iter().filter(|s| !created.contains(s)).collect();
+    for container in &sharing {
+        let kept = previous(container);
+        if runtime.container(&kept).await?.is_some() {
+            say(&format!("Putting {container} back from {kept}"));
+            if runtime.container(container).await?.is_some() {
+                runtime.remove_container(container).await?;
+            }
+            runtime.rename(&kept, container).await?;
         }
     }
     if runtime.container(name).await?.is_some() {
@@ -791,6 +1122,8 @@ mod tests {
         /// Whether the state is a Docker volume nucleoctl can copy, or a folder on the host.
         state_in_volume: bool,
         stop_timeout: Option<i64>,
+        /// The definition a file gave it, when one did.
+        definition: Option<crate::spec::Service>,
     }
 
     /// A small Docker engine: containers and volumes that the operations really change.
@@ -1037,8 +1370,29 @@ mod tests {
             }
             Ok(RunOutput::default())
         }
-        async fn definition(&self, _: &str) -> anyhow::Result<crate::spec::Service> {
-            unreachable!()
+        async fn definition(&self, name: &str) -> anyhow::Result<crate::spec::Service> {
+            let containers = self.containers.borrow();
+            let c = containers.get(name).ok_or_else(|| anyhow!("no container {name}"))?;
+            let mut d = c.definition.clone().unwrap_or_default();
+            d.name = name.into();
+            d.image = c.image.clone();
+            Ok(d)
+        }
+        async fn create_from(
+            &self,
+            service: &crate::spec::Service,
+            network_of: Option<&str>,
+            env: &BTreeMap<String, String>,
+        ) -> anyhow::Result<()> {
+            let c = C {
+                image: service.image.clone(),
+                network_of: network_of.map(String::from),
+                settings: env.iter().map(|(n, v)| format!("env {n}={v}")).collect(),
+                definition: Some(service.clone()),
+                ..C::default()
+            };
+            self.containers.borrow_mut().insert(service.name.clone(), c);
+            self.log(format!("create {} from its definition", service.name))
         }
         async fn exec_input(&self, _: &str, command: &[String], input: &[u8]) -> anyhow::Result<RunOutput> {
             self.inputs.borrow_mut().push((command.to_vec(), input.to_vec()));
@@ -1065,6 +1419,15 @@ mod tests {
                 crate::runtime::EnvName { name: e.split_once('=').map_or(e, |(n, _)| n).into(), from_image: false }
             }));
             Ok(names)
+        }
+        async fn env_matching(&self, name: &str, values: &BTreeMap<String, String>) -> anyhow::Result<Vec<String>> {
+            let containers = self.containers.borrow();
+            let settings = &containers[name].settings;
+            Ok(values
+                .iter()
+                .filter(|(n, v)| settings.contains(&format!("env {n}={v}")))
+                .map(|(n, _)| n.clone())
+                .collect())
         }
         async fn read_file(&self, _: &str, _: &str) -> anyhow::Result<Vec<u8>> {
             unreachable!()
@@ -1104,6 +1467,7 @@ mod tests {
                 network_of: change.network_of.clone().or(old.network_of),
                 settings,
                 stop_timeout: change.stop_timeout_s.or(old.stop_timeout),
+                definition: change.desired.clone().or(old.definition.clone()),
                 ..old
             };
             self.containers.borrow_mut().insert(name.into(), new);
@@ -1138,6 +1502,7 @@ mod tests {
             unset: vec![],
             channel: None,
             stop_timeout_s: None,
+            spec: None,
         }
     }
 
@@ -1372,6 +1737,114 @@ mod tests {
         let env = BTreeMap::from([("OPENCLAW_STOP_TIMEOUT_MS".to_string(), "5000".to_string())]);
         let err = block_on(prepare(&engine, &UpdateOptions { env, ..options(OLD) })).err().unwrap().to_string();
         assert!(err.contains("set it with --stop-timeout"), "{err}");
+    }
+
+    /// A file for the adoptable engine: the gateway with a published port, its proxy, and a new watcher sidecar.
+    fn spec_file() -> crate::spec::ComposeSpec {
+        use crate::spec::{PortEntry, Service};
+        let gateway = Service {
+            name: "nucleo-gateway".into(),
+            image: NEW.into(),
+            environment: vec!["SECRET".into()],
+            ports: vec![PortEntry { host_ip: None, published: Some(18790), target: 18789, protocol: "tcp".into() }],
+            ..Default::default()
+        };
+        let proxy = Service {
+            name: "socket-proxy".into(),
+            image: PROXY.into(),
+            shares_gateway_network: true,
+            ..Default::default()
+        };
+        let watcher = Service {
+            name: "watcher".into(),
+            image: "example/watcher:1".into(),
+            environment: vec!["TOKEN".into()],
+            shares_gateway_network: true,
+            ..Default::default()
+        };
+        crate::spec::ComposeSpec {
+            gateway,
+            sidecars: vec![proxy, watcher],
+            literal_env: BTreeMap::from([("watcher".into(), BTreeMap::from([("TOKEN".into(), "abc".into())]))]),
+        }
+    }
+
+    #[test]
+    fn a_file_applies_the_gateway_section_creates_a_sidecar_and_a_rollback_undoes_both() {
+        let engine = Engine::adoptable();
+        let opts = UpdateOptions { spec: Some(spec_file()), ..adopting(NEW) };
+        let plan = plan_update(&block_on(prepare(&engine, &opts)).unwrap(), &opts).join("\n");
+        assert!(plan.contains("the file changes its ports"), "{plan}");
+        assert!(plan.contains("Create watcher from the file in nucleo-gateway's network"), "{plan}");
+        assert!(plan.contains("Recreate socket-proxy as it is"), "{plan}");
+        assert!(plan.contains("removing watcher"), "{plan}");
+        block_on(apply_update(&engine, &opts, &mut |_| {})).unwrap();
+        {
+            let containers = engine.containers.borrow();
+            let gw = &containers["nucleo-gateway"];
+            assert_eq!(gw.definition.as_ref().unwrap().ports[0].published, Some(18790), "the file's port is applied");
+            assert_eq!(gw.labels.get(LABEL_SPEC_CREATED).map(String::as_str), Some("watcher"));
+            let watcher = &containers["watcher"];
+            assert!(watcher.running && watcher.network_of.as_deref() == Some("nucleo-gateway"));
+            assert_eq!(watcher.settings, ["env TOKEN=abc"]);
+        }
+        let again =
+            block_on(prepare(&engine, &UpdateOptions { spec: Some(spec_file()), adopt: false, ..adopting(NEW) }))
+                .err()
+                .unwrap()
+                .to_string();
+        assert!(again.contains("matches the file"), "the same file applied twice changes nothing: {again}");
+        let plan = block_on(prepare_rollback(&engine, None)).unwrap();
+        let steps = plan_rollback(&plan).join("\n");
+        assert!(steps.contains("Remove watcher, which the last update created from a file"), "{steps}");
+        block_on(apply_rollback(&engine, &plan, Duration::from_secs(5), &mut |_| {})).unwrap();
+        let containers = engine.containers.borrow();
+        assert!(!containers.contains_key("watcher"), "the sidecar the update created is gone");
+        assert_eq!(containers["nucleo-gateway"].image, OLD);
+        assert!(containers["socket-proxy"].running);
+    }
+
+    #[test]
+    fn a_changed_sidecar_keeps_its_old_copy_and_a_rollback_puts_it_back() {
+        let engine = Engine::adoptable();
+        let mut spec = spec_file();
+        spec.sidecars.retain(|s| s.name == "socket-proxy");
+        spec.sidecars[0].image = "example/socket-proxy:2".into();
+        let opts = UpdateOptions { spec: Some(spec), ..adopting(NEW) };
+        let plan = plan_update(&block_on(prepare(&engine, &opts)).unwrap(), &opts).join("\n");
+        assert!(
+            plan.contains("Recreate socket-proxy from the file (image), keeping the old one as socket-proxy-previous"),
+            "{plan}"
+        );
+        block_on(apply_update(&engine, &opts, &mut |_| {})).unwrap();
+        assert_eq!(engine.containers.borrow()["socket-proxy"].image, "example/socket-proxy:2");
+        assert!(engine.containers.borrow().contains_key("socket-proxy-previous"));
+        let plan = block_on(prepare_rollback(&engine, None)).unwrap();
+        assert!(plan_rollback(&plan).join("\n").contains("Put socket-proxy back from socket-proxy-previous"));
+        block_on(apply_rollback(&engine, &plan, Duration::from_secs(5), &mut |_| {})).unwrap();
+        let containers = engine.containers.borrow();
+        assert_eq!(containers["socket-proxy"].image, PROXY);
+        assert!(!containers.contains_key("socket-proxy-previous"));
+    }
+
+    #[test]
+    fn a_file_refuses_a_container_it_leaves_out_and_a_variable_with_no_value() {
+        let engine = Engine::adoptable();
+        let mut spec = spec_file();
+        spec.sidecars.retain(|s| s.name == "watcher");
+        let err =
+            block_on(prepare(&engine, &UpdateOptions { spec: Some(spec), ..adopting(NEW) })).err().unwrap().to_string();
+        assert!(err.contains("socket-proxy runs in nucleo-gateway's network but the file does not list it"), "{err}");
+        let mut spec = spec_file();
+        spec.literal_env.clear();
+        let err =
+            block_on(prepare(&engine, &UpdateOptions { spec: Some(spec), ..adopting(NEW) })).err().unwrap().to_string();
+        assert!(err.contains("watcher's TOKEN has no value"), "{err}");
+        let mut spec = spec_file();
+        spec.gateway.environment.clear();
+        let opts = UpdateOptions { spec: Some(spec), ..adopting(NEW) };
+        let plan = plan_update(&block_on(prepare(&engine, &opts)).unwrap(), &opts).join("\n");
+        assert!(plan.contains("leaves out SECRET"), "{plan}");
     }
 
     #[test]

@@ -322,6 +322,14 @@ mod tests {
         async fn logs_tail(&self, _: &str, _: usize) -> anyhow::Result<String> {
             unreachable!()
         }
+        async fn create_from(
+            &self,
+            _: &crate::spec::Service,
+            _: Option<&str>,
+            _: &BTreeMap<String, String>,
+        ) -> anyhow::Result<()> {
+            unreachable!()
+        }
         async fn definition(&self, _: &str) -> anyhow::Result<crate::spec::Service> {
             unreachable!()
         }
@@ -329,6 +337,13 @@ mod tests {
             unreachable!()
         }
         async fn env_names(&self, _: &str) -> anyhow::Result<Vec<crate::runtime::EnvName>> {
+            unreachable!()
+        }
+        async fn env_matching(
+            &self,
+            _: &str,
+            _: &std::collections::BTreeMap<String, String>,
+        ) -> anyhow::Result<Vec<String>> {
             unreachable!()
         }
         async fn pull(&self, image: &str, progress: &mut dyn FnMut(&str)) -> anyhow::Result<()> {
