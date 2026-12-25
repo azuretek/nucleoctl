@@ -1,12 +1,14 @@
 #!/usr/bin/env bash
 # Publishes the Homebrew formula for one nucleoctl release to the tap azuretek/homebrew-nucleo: writes it from
 # the release's SHA256SUMS, checks it with brew style and brew audit, installs it and runs its test in
-# Homebrew's own container, and only then pushes it.
+# Homebrew's own container, and only then pushes it, tagged with the release's version.
 #
 #   ci/homebrew-publish.sh <tag> <stable|dev>
 #
 # Needs GH_TOKEN to read the release and HOMEBREW_TAP_DEPLOY_KEY, a deploy key with write access to the tap.
-# The commit is authored as the repository's owner, read from GitHub rather than written here.
+# The commit and its tag are authored as the repository's owner, read from GitHub rather than written here.
+# The tag is the release tag, annotated with the formula and the run that published it; an existing tag is
+# never moved, so a re-run for the same release changes nothing.
 set -euo pipefail
 
 [ $# -eq 2 ] || { echo "usage: $0 <tag> <stable|dev>" >&2; exit 2; }
@@ -31,8 +33,8 @@ git clone --quiet --depth 1 git@github.com:azuretek/homebrew-nucleo.git "$work/t
 mkdir -p "$work/tap/Formula"
 "$here/homebrew-formula.sh" "$tag" "$channel" "$work/SHA256SUMS" "$work/tap" > "$work/tap/Formula/$formula.rb"
 
-if git -C "$work/tap" ls-files --error-unmatch "Formula/$formula.rb" >/dev/null 2>&1 && git -C "$work/tap" diff --quiet -- "Formula/$formula.rb"; then
-  echo "Formula/$formula.rb already describes $tag"
+if git -C "$work/tap" ls-remote --exit-code --tags origin "refs/tags/$tag" >/dev/null 2>&1; then
+  echo "the tap already has $tag, so it is published; nothing to do"
   exit 0
 fi
 
@@ -51,7 +53,10 @@ owner=${GITHUB_REPOSITORY_OWNER:-azuretek}
 read -r id name < <(gh api "users/$owner" --jq '"\(.id) \(.name // .login)"')
 export GIT_AUTHOR_NAME="$name" GIT_COMMITTER_NAME="$name"
 export GIT_AUTHOR_EMAIL="$id+$owner@users.noreply.github.com" GIT_COMMITTER_EMAIL="$id+$owner@users.noreply.github.com"
+
 git -C "$work/tap" add "Formula/$formula.rb"
-git -C "$work/tap" commit --quiet -m "feat($formula): $tag" -m "Written by azuretek/nucleoctl's ci/homebrew-formula.sh from the release's SHA256SUMS, and checked with brew style, brew audit, brew install and brew test before this push."
-git -C "$work/tap" push --quiet origin HEAD:main
-echo "Published Formula/$formula.rb for $tag"
+git -C "$work/tap" diff --cached --quiet || git -C "$work/tap" commit --quiet -m "feat($formula): $tag" -m "Written by azuretek/nucleoctl's ci/homebrew-formula.sh from the release's SHA256SUMS, and checked with brew style, brew audit, brew install and brew test before this push."
+run="${GITHUB_SERVER_URL:-https://github.com}/${GITHUB_REPOSITORY:-azuretek/nucleoctl}/actions/runs/${GITHUB_RUN_ID:-local}"
+git -C "$work/tap" tag -a "$tag" -m "$formula ${tag#v}" -m "Published by azuretek/nucleoctl from release $tag: $run"
+git -C "$work/tap" push --quiet origin HEAD:main "refs/tags/$tag"
+echo "Published Formula/$formula.rb for $tag, tagged $tag"
