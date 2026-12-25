@@ -123,7 +123,19 @@ fn plan_from(
 pub fn plan(version: Option<&str>, channel: Channel) -> anyhow::Result<Plan> {
     let asset = asset_name(std::env::consts::OS, std::env::consts::ARCH)?;
     let path = std::env::current_exe().context("finding nucleoctl's own path")?;
+    refuse_package_managed(&std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone()))?;
     plan_from(&releases()?, version, channel, &asset, path)
+}
+
+/// A nucleoctl that Homebrew installed is Homebrew's to update: replacing it in place would leave the Cellar
+/// recording a version it no longer holds, and the next `brew upgrade` would put the old one back.
+fn refuse_package_managed(path: &Path) -> anyhow::Result<()> {
+    let parts: Vec<String> = path.components().map(|c| c.as_os_str().to_string_lossy().into_owned()).collect();
+    if let Some(at) = parts.iter().position(|part| part == "Cellar") {
+        let formula = parts.get(at + 1).map_or("nucleoctl", String::as_str);
+        bail!("nucleoctl was installed with Homebrew; update it with: brew upgrade {formula}");
+    }
+    Ok(())
 }
 
 pub fn render(plan: &Plan) -> Vec<String> {
@@ -202,6 +214,16 @@ pub fn apply(plan: &Plan, say: &mut dyn FnMut(&str)) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_homebrew_install_is_left_to_homebrew() {
+        let err = refuse_package_managed(Path::new("/opt/homebrew/Cellar/nucleoctl-dev/0.1.0-dev.51/bin/nucleoctl"))
+            .unwrap_err()
+            .to_string();
+        assert_eq!(err, "nucleoctl was installed with Homebrew; update it with: brew upgrade nucleoctl-dev");
+        assert!(refuse_package_managed(Path::new("/usr/local/Cellar/nucleoctl/1.0.0/bin/nucleoctl")).is_err());
+        assert!(refuse_package_managed(Path::new("/opt/tools/bin/nucleoctl")).is_ok());
+    }
 
     fn release(tag: &str, draft: bool, assets: &[&str]) -> Release {
         Release {

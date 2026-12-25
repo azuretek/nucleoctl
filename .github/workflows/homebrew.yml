@@ -1,0 +1,36 @@
+name: homebrew
+
+# Writes the stable formula, nucleoctl, in the tap azuretek/homebrew-nucleo when a full release is published.
+# The dev formula is written by ci.yml's release job, because a release published with the workflow's own token
+# starts no other workflow. Run it by hand to rewrite either formula for a given release.
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag, for example v0.2.0
+        required: true
+      channel:
+        description: Which formula to write
+        type: choice
+        options: [stable, dev]
+        default: stable
+
+permissions:
+  contents: read
+
+jobs:
+  formula:
+    if: github.event_name == 'workflow_dispatch' || !github.event.release.prerelease
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: write, check and push the formula
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HOMEBREW_TAP_DEPLOY_KEY: ${{ secrets.HOMEBREW_TAP_DEPLOY_KEY }}
+          TAG: ${{ inputs.tag || github.event.release.tag_name }}
+          CHANNEL: ${{ inputs.channel || 'stable' }}
+        run: ci/homebrew-publish.sh "$TAG" "$CHANNEL"

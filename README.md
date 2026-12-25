@@ -6,6 +6,32 @@ A command-line tool for running [Núcleo](https://github.com/azuretek/nucleo) at
 
 ## Usage
 
+### Get nucleoctl
+
+On Linux or macOS:
+
+```
+$ curl -fsSL https://nucleo.azuretek.com/install.sh | sh -s -- --channel dev
+```
+
+On Windows, in PowerShell:
+
+```
+> & ([scriptblock]::Create((irm https://nucleo.azuretek.com/install.ps1))) -Channel dev
+```
+
+Or with Homebrew on macOS or Linux:
+
+```
+$ brew install azuretek/nucleo/nucleoctl-dev
+```
+
+The scripts pick the binary for your platform from a release, check it against the release's `SHA256SUMS`, and install it without root: to `~/.local/bin` on Linux and macOS, and to `%LOCALAPPDATA%\nucleoctl\bin` on Windows, added to your user PATH. They take the same channels as `self-update`: stable by default, `--channel dev` (`-Channel dev`) for the newest dev build, or `--version <tag>` for one release exactly, and `--dir` for another folder. The channel is saved, so a later `nucleoctl self-update` follows it. Every release so far is a dev build, so name the dev channel. The same scripts are in this repo as `install.sh` and `install.ps1`.
+
+Homebrew has a formula per channel in [azuretek/homebrew-nucleo](https://github.com/azuretek/homebrew-nucleo): `nucleoctl-dev` now, and `nucleoctl` from the first stable release. A nucleoctl that Homebrew installed is updated with `brew upgrade`; `nucleoctl self-update` refuses it and says so.
+
+You can also download a binary from the [releases](https://github.com/azuretek/nucleoctl/releases) by hand and check it with `sha256sum -c SHA256SUMS --ignore-missing`.
+
 ### Install
 
 ```
