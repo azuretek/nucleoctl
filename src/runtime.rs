@@ -111,6 +111,9 @@ pub struct Recreate {
     pub unset: Vec<String>,
     /// The new container's stop timeout in seconds; the old container's when `None`.
     pub stop_timeout_s: Option<i64>,
+    /// A definition from a Compose file written over the old container's settings: what the format carries comes
+    /// from it, and the rest is carried over.
+    pub desired: Option<crate::spec::Service>,
 }
 
 /// A variable in a container's environment, by name only: nucleoctl never reads a value back out.
@@ -183,10 +186,25 @@ pub trait Runtime {
     /// Runs a command in a running container with `input` on its standard input, so a value never appears in its
     /// arguments or environment.
     async fn exec_input(&self, name: &str, command: &[String], input: &[u8]) -> anyhow::Result<RunOutput>;
+    /// Creates a container from its definition alone, with these environment values, in another's network
+    /// namespace when one is named.
+    async fn create_from(
+        &self,
+        service: &crate::spec::Service,
+        network_of: Option<&str>,
+        env: &BTreeMap<String, String>,
+    ) -> anyhow::Result<()>;
     /// A container's definition as nucleoctl writes it down, its environment by name only.
     async fn definition(&self, name: &str) -> anyhow::Result<crate::spec::Service>;
     /// The names in a container's environment, and whether each came from its image.
     async fn env_names(&self, name: &str) -> anyhow::Result<Vec<EnvName>>;
+    /// The names among `values` that a container sets to exactly that value. Only names come back, so a value is
+    /// compared inside the engine's answer and never leaves it.
+    async fn env_matching(
+        &self,
+        name: &str,
+        values: &std::collections::BTreeMap<String, String>,
+    ) -> anyhow::Result<Vec<String>>;
     /// Reads one file out of a container, running or not.
     async fn read_file(&self, name: &str, path: &str) -> anyhow::Result<Vec<u8>>;
     /// An image on this machine, or `None` when it would have to be pulled.

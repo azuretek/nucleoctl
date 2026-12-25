@@ -132,6 +132,12 @@ enum Command {
         /// the gateway with a new environment, such as a rotated key, and rollback returns to the old one.
         #[arg(long, value_name = "FILE")]
         env_file: Option<std::path::PathBuf>,
+        /// Apply a Docker Compose file in the format nucleoctl spec writes: the gateway section's settings go onto
+        /// the new gateway, and each sidecar it lists is created, recreated or kept in the gateway's network. The
+        /// file's image is used unless --image, --build, --version or --channel names one. Values written as
+        /// ${NAME} keep the running container's, or take --env-file's.
+        #[arg(long, value_name = "FILE")]
+        spec: Option<std::path::PathBuf>,
         /// Seconds the runtime waits after SIGTERM before it kills the new gateway; the old container's when omitted.
         /// The gateway is told the same deadline as OPENCLAW_STOP_TIMEOUT_MS.
         #[arg(long, value_name = "SECONDS", value_parser = clap::value_parser!(i64).range(1..=3600))]
@@ -495,11 +501,27 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             adopt,
             no_state_backup,
             env_file,
+            spec,
             stop_timeout,
             apply,
             probe_model,
             ..
         } => {
+            let spec = match &spec {
+                Some(path) => Some(
+                    spec::parse_compose(
+                        &std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?,
+                    )
+                    .with_context(|| format!("reading {}", path.display()))?,
+                ),
+                None => None,
+            };
+            // The file names the gateway's image unless a flag names one.
+            let image = image.or_else(|| match (&build, &version, &channel) {
+                (None, None, None) => spec.as_ref().map(|s| s.gateway.image.clone()),
+                _ => None,
+            });
+            let stop_timeout = stop_timeout.or(spec.as_ref().and_then(|s| s.gateway.stop_grace_seconds));
             let env = match env_file {
                 None => Default::default(),
                 Some(path) => {
@@ -577,6 +599,7 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                 unset: vec![],
                 channel: channel.or(from_channel.as_ref().map(|_| follows)),
                 stop_timeout_s: stop_timeout,
+                spec,
             };
             if !apply {
                 let prepared = update::prepare(&docker, &options).await?;
@@ -756,6 +779,7 @@ async fn env_command(action: EnvAction) -> anyhow::Result<ExitCode> {
         unset,
         channel: None,
         stop_timeout_s: None,
+        spec: None,
     };
     if !roll.apply {
         let prepared = update::prepare(&docker, &options).await?;
