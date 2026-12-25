@@ -34,7 +34,8 @@ if [ -f "$tap/Formula/$other.rb" ]; then
 fi
 
 cat <<EOF
-# Written by azuretek/nucleoctl's ci/homebrew-formula.sh for $tag; a change here is overwritten by the next release.
+# Written by azuretek/nucleoctl's ci/homebrew-formula.sh for $tag.
+# A change made here is overwritten by the next release.
 class $class < Formula
   desc "Install, update, back up and roll back a Núcleo gateway"
   homepage "https://nucleo.azuretek.com"
