@@ -392,22 +392,90 @@ jobs:
         if: failure()
         run: docker logs nucleo-gateway 2>&1 | tail -50
 
+  installer:
+    # The install scripts against real releases on each platform: the newest dev release with the channel saved
+    # for self-update, an exact older release with no channel saved, and stable refusing while there is none.
+    name: installer (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm, macos-15, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GITHUB_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: find the releases to install
+        shell: bash
+        run: |
+          set -euo pipefail
+          tags=$(gh release list -R "$GITHUB_REPOSITORY" --limit 2 --exclude-drafts --json tagName -q '.[].tagName')
+          { echo "NEWEST=$(sed -n 1p <<< "$tags")"; echo "OLDER=$(sed -n 2p <<< "$tags")"
+            echo "STABLE=$(gh release list -R "$GITHUB_REPOSITORY" --limit 1 --exclude-drafts --exclude-pre-releases --json tagName -q '.[0].tagName // ""')"; } >> "$GITHUB_ENV"
+      - name: install.sh
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          t=$RUNNER_TEMP
+          NUCLEOCTL_STATE_DIR=$t/dev-state sh install.sh --channel dev --dir "$t/dev"
+          [ "$("$t/dev/nucleoctl" --version)" = "nucleoctl ${NEWEST#v}" ] || { echo "dev did not install $NEWEST" >&2; exit 1; }
+          [ "$(cat "$t/dev-state/self-update-channel")" = dev ] || { echo "the dev channel was not saved" >&2; exit 1; }
+          NUCLEOCTL_STATE_DIR=$t/pin-state sh install.sh --version "$OLDER" --dir "$t/pin"
+          [ "$("$t/pin/nucleoctl" --version)" = "nucleoctl ${OLDER#v}" ] || { echo "--version did not install $OLDER" >&2; exit 1; }
+          [ ! -e "$t/pin-state/self-update-channel" ] || { echo "--version alone saved a channel" >&2; exit 1; }
+          if [ -z "$STABLE" ]; then
+            if NUCLEOCTL_STATE_DIR=$t/st-state sh install.sh --dir "$t/stable" 2> err.txt; then echo "stable installed with no stable release" >&2; exit 1; fi
+            grep -q 'no stable release of azuretek/nucleoctl yet' err.txt || { cat err.txt >&2; exit 1; }
+            [ ! -e "$t/stable/nucleoctl" ] || { echo "a refused install left a binary" >&2; exit 1; }
+          else
+            NUCLEOCTL_STATE_DIR=$t/st-state sh install.sh --dir "$t/stable"
+            [ "$("$t/stable/nucleoctl" --version)" = "nucleoctl ${STABLE#v}" ] || { echo "stable did not install $STABLE" >&2; exit 1; }
+          fi
+          if sh install.sh --version v0.0.0-none --dir "$t/none" 2> err.txt; then echo "installed a release that does not exist" >&2; exit 1; fi
+          grep -q 'release v0.0.0-none has no' err.txt || { cat err.txt >&2; exit 1; }
+      - name: install.ps1
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $t = $env:RUNNER_TEMP
+          $env:NUCLEOCTL_STATE_DIR = "$t\dev-state"
+          & ./install.ps1 -Channel dev -Dir "$t\dev"
+          if ((& "$t\dev\nucleoctl.exe" --version) -ne "nucleoctl $($env:NEWEST.TrimStart('v'))") { throw "dev did not install $env:NEWEST" }
+          if ((Get-Content "$t\dev-state\self-update-channel").Trim() -ne 'dev') { throw 'the dev channel was not saved' }
+          if (-not (([Environment]::GetEnvironmentVariable('Path', 'User') -split ';') -contains "$t\dev")) { throw 'the folder was not added to the user PATH' }
+          $env:NUCLEOCTL_STATE_DIR = "$t\pin-state"
+          & ./install.ps1 -Version $env:OLDER -Dir "$t\pin"
+          if ((& "$t\pin\nucleoctl.exe" --version) -ne "nucleoctl $($env:OLDER.TrimStart('v'))") { throw "-Version did not install $env:OLDER" }
+          if (Test-Path "$t\pin-state\self-update-channel") { throw '-Version alone saved a channel' }
+          if (-not $env:STABLE) {
+            $env:NUCLEOCTL_STATE_DIR = "$t\st-state"
+            $out = pwsh -NoProfile -File ./install.ps1 -Dir "$t\stable" 2>&1 | Out-String
+            if ($LASTEXITCODE -eq 0) { throw 'stable installed with no stable release' }
+            if ($out -notmatch 'no stable release of azuretek/nucleoctl yet') { throw $out }
+          }
+          # The refusal above leaves its exit code in LASTEXITCODE, which GitHub's pwsh shell would report as the step's.
+          exit 0
+
   tests:
-    # The required check: every build leg and the integration run, so a ruleset names one check, not seven.
-    needs: [build, integration]
+    # The required check: every build leg, the integration run and the installers, so a ruleset names one check.
+    needs: [build, integration, installer]
     if: always()
     runs-on: ubuntu-24.04
     steps:
       - run: |
-          echo "build: ${{ needs.build.result }}, integration: ${{ needs.integration.result }}"
-          [ "${{ needs.build.result }}" = success ] && [ "${{ needs.integration.result }}" = success ]
+          echo "build: ${{ needs.build.result }}, integration: ${{ needs.integration.result }}, installer: ${{ needs.installer.result }}"
+          [ "${{ needs.build.result }}" = success ] && [ "${{ needs.integration.result }}" = success ] && [ "${{ needs.installer.result }}" = success ]
 
   release:
-    # A dev pre-release per green push to main, keeping the newest 10.
+    # A dev pre-release per green push to main, keeping the newest 10, and the tap's nucleoctl-dev formula moved to it.
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     needs: [lint, tests]
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 30
     permissions:
       contents: write
     steps:
@@ -425,8 +493,14 @@ jobs:
           tag="v${version}-dev.${{ github.run_number }}"
           (cd dist && sha256sum nucleoctl-* > SHA256SUMS && cat SHA256SUMS)
           test "$(ls dist/nucleoctl-* | wc -l)" -eq 6
+          echo "TAG=$tag" >> "$GITHUB_ENV"
           gh release create "$tag" dist/* --prerelease --target "$GITHUB_SHA" --title "$tag" \
             --notes "Development build of $GITHUB_SHA. Every binary was built and tested on its own platform; check a download against SHA256SUMS."
+      - name: move the Homebrew tap's nucleoctl-dev to this release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HOMEBREW_TAP_DEPLOY_KEY: ${{ secrets.HOMEBREW_TAP_DEPLOY_KEY }}
+        run: ci/homebrew-publish.sh "$TAG" dev
       - name: keep the newest 10 dev pre-releases
         env:
           GH_TOKEN: ${{ github.token }}
