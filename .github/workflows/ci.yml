@@ -457,6 +457,8 @@ jobs:
             if ($LASTEXITCODE -eq 0) { throw 'stable installed with no stable release' }
             if ($out -notmatch 'no stable release of azuretek/nucleoctl yet') { throw $out }
           }
+          # The refusal above leaves its exit code in LASTEXITCODE, which GitHub's pwsh shell would report as the step's.
+          exit 0
 
   tests:
     # The required check: every build leg, the integration run and the installers, so a ruleset names one check.
