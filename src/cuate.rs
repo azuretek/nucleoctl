@@ -38,8 +38,14 @@ pub const SCOPE: &str = "agent";
 pub const TOKEN_SECRET: &str = "CUATE_TOKEN";
 pub const HOOK_SECRET: &str = "CUATE_HOOK_SECRET";
 pub const HOOK_KEY: &str = "CUATE_HOOK_KEY";
-/// The first Cuate release whose tokens have the agent scope, once one is published.
-pub const AGENT_SCOPE_RELEASE: Option<&str> = None;
+/// The `hooks add` option that binds a hook to an agent token's allowlist, so it delivers only events from the chats
+/// that token may use. Cuate's `help` prints it on a `hooks add` line of its own.
+pub const HOOK_ALLOWLIST_FLAG: &str = "--allowlist-of";
+/// Stands for the new token's id in a plan, before `token create` has printed it.
+const TOKEN_ID_PLACEHOLDER: &str = "TOKEN_ID";
+/// The first Cuate release whose tokens have the agent scope and whose `hooks add` takes `--allowlist-of`, once one
+/// is published. Both arrived in one change, azuretek/cuate#553.
+pub const AGENT_RELEASE: Option<&str> = None;
 
 const QUICK: Duration = Duration::from_secs(60);
 const SLOW: Duration = Duration::from_secs(180);
@@ -300,6 +306,9 @@ pub struct Capabilities {
     pub scopes: Vec<String>,
     /// The `token create` option that limits a token to an allowlist of chats.
     pub allow_flag: Option<String>,
+    /// `hooks add` takes `--allowlist-of`. A Cuate without it ignores the option and adds a hook that hears every
+    /// chat, so it is read from `help` rather than tried.
+    pub hook_allowlist: bool,
     pub events: Vec<String>,
 }
 
@@ -322,9 +331,17 @@ pub fn parse_help(help: &str) -> (Vec<String>, Option<String>) {
     (scopes, allow)
 }
 
+/// Whether `help` names `--allowlist-of` on a `hooks add` line.
+pub fn parse_hook_allowlist(help: &str) -> bool {
+    help.lines()
+        .filter(|l| l.contains("hooks add"))
+        .any(|l| l.split_whitespace().any(|w| w.trim_start_matches('[') == HOOK_ALLOWLIST_FLAG))
+}
+
 pub fn capabilities(remote: &dyn Remote, cli: &Cli) -> anyhow::Result<Capabilities> {
     let help = remote.run(&cli.command(&["help"]), None, QUICK)?;
     let (scopes, allow_flag) = parse_help(&help.stdout);
+    let hook_allowlist = parse_hook_allowlist(&help.stdout);
     let mut events = vec![];
     if let Some(spec) = cli.api_spec() {
         let script = "process.stdout.write(Object.keys(require(process.argv[1]).events).join(','))";
@@ -333,15 +350,17 @@ pub fn capabilities(remote: &dyn Remote, cli: &Cli) -> anyhow::Result<Capabiliti
             events = out.stdout.trim().split(',').filter(|e| !e.is_empty()).map(str::to_string).collect();
         }
     }
-    Ok(Capabilities { scopes, allow_flag, events })
+    Ok(Capabilities { scopes, allow_flag, hook_allowlist, events })
 }
 
 /// A server too old for Núcleo: which release is needed and the Cuate command that would update it. nucleoctl never
 /// runs that command: the server is the user's to update.
 fn too_old(host: &str, service: &Service, seen: &Observed, what: &str) -> anyhow::Error {
-    let needed = match AGENT_SCOPE_RELEASE {
+    let needed = match AGENT_RELEASE {
         Some(v) => format!("Cuate {v} or newer"),
-        None => "a Cuate release with the agent token scope, and no published release has it yet".into(),
+        None => "a Cuate release with azuretek/cuate#553 (the agent token scope and hooks add --allowlist-of), and no \
+                 published release has it yet"
+            .into(),
     };
     let update = if service.cli.install_root.is_some() {
         shown(&service.cli.service(&["service", "update", "--release"]))
@@ -788,6 +807,15 @@ pub async fn connect<G: Gateway>(
     if o.allow.is_empty() {
         bail!("name the chats Núcleo may use with --allow; an agent token is limited to an allowlist");
     }
+    // Cuate trims each entry and refuses the whole token for an empty one, so that is caught here, before the Mac is
+    // asked anything.
+    let entries: Vec<&str> = o.allow.iter().map(|e| e.trim()).collect();
+    if entries.iter().any(|e| e.is_empty()) {
+        bail!(
+            "an empty --allow entry was given (--allow a,,b or --allow ''); name each chat id, phone number or email \
+             address"
+        );
+    }
     let service = pick(&host, find_services(remote)?, o.data.as_deref(), o.install_root.as_deref())?;
     let seen = observe(remote, &service)?;
     for line in describe(&host, &service, &seen) {
@@ -815,6 +843,14 @@ pub async fn connect<G: Gateway>(
     let Some(allow_flag) = caps.allow_flag.clone() else {
         return Err(too_old(&host, &service, &seen, "cannot limit a token to an allowlist of chats"));
     };
+    if !caps.hook_allowlist {
+        return Err(too_old(
+            &host,
+            &service,
+            &seen,
+            &format!("cannot bind a hook to a token's allowlist (hooks add {HOOK_ALLOWLIST_FLAG})"),
+        ));
+    }
     let missing: Vec<&str> = HOOK_EVENTS.iter().copied().filter(|e| !caps.events.iter().any(|x| x == e)).collect();
     if !missing.is_empty() {
         return Err(too_old(&host, &service, &seen, &format!("does not send the hook events {}", missing.join(", "))));
@@ -848,11 +884,15 @@ pub async fn connect<G: Gateway>(
             clash.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(", ")
         );
     }
-    let allow = o.allow.join(",");
+    let allow = entries.join(",");
     let token_cmd =
         service.cli.handing_to(&["token", "create", "--scope", SCOPE, "--name", &id, &allow_flag, &allow], &["cat"]);
     let events = HOOK_EVENTS.join(",");
-    let hook_cmd = service.cli.command(&["hooks", "add", &id, &hook_url, "--events", &events]);
+    // The hook is bound to the new token's allowlist, so it delivers only events from the chats that token may use;
+    // the id is known once token create has printed it.
+    let hook_cmd = |token_id: &str| {
+        service.cli.command(&["hooks", "add", &id, &hook_url, "--events", &events, HOOK_ALLOWLIST_FLAG, token_id])
+    };
     let test_cmd = service.cli.command(&["hooks", "test", &id, "--event", "message.new"]);
     let patch = connect_patch(&url);
     let mut steps = vec![
@@ -862,9 +902,10 @@ pub async fn connect<G: Gateway>(
             shown(&token_cmd)
         ),
         format!(
-            "Add the hook {id} for {events}, delivering to {hook_url}, and move its secret and key straight into the \
-             secret store as {HOOK_SECRET} and {HOOK_KEY}: {}",
-            shown(&hook_cmd)
+            "Add the hook {id} for {events}, bound to the new token's allowlist so it delivers only events from those \
+             chats, delivering to {hook_url}, and move its secret and key straight into the secret store as \
+             {HOOK_SECRET} and {HOOK_KEY} ({TOKEN_ID_PLACEHOLDER} is the id token create prints): {}",
+            shown(&hook_cmd(TOKEN_ID_PLACEHOLDER))
         ),
         format!("Copy {gw}'s config to {}.nucleoctl-{}.bak", gateway.config_path(), o.now),
         format!("Merge into {gw}'s config, keeping every other setting: {patch}"),
@@ -944,7 +985,7 @@ async fn make_connection<G: Gateway>(
     remote: &dyn Remote,
     gateway: &G,
     token_cmd: &[String],
-    hook_cmd: &[String],
+    hook_cmd: &dyn Fn(&str) -> Vec<String>,
     patch: &Value,
     o: &Connect,
     made: &mut Made,
@@ -962,6 +1003,7 @@ async fn make_connection<G: Gateway>(
             bail!("Cuate's answer to token create was not in the form nucleoctl reads");
         }
     };
+    let hook_cmd = hook_cmd(&token_id);
     made.token = Some(token_id);
     gateway.set_secret(TOKEN_SECRET, token.as_bytes()).await?;
     drop(token);
@@ -969,7 +1011,7 @@ async fn make_connection<G: Gateway>(
     say(&format!("Stored the token in {}'s secret store as {TOKEN_SECRET}", gateway.name()));
 
     say("Adding the hook");
-    let out = checked(remote.run(hook_cmd, None, QUICK)?, "hooks add")?;
+    let out = checked(remote.run(&hook_cmd, None, QUICK)?, "hooks add")?;
     made.hook = hook_cmd.get(4).cloned();
     let (secret, key) = parse_hook(&out.stdout)?;
     gateway.set_secret(HOOK_SECRET, secret.as_bytes()).await?;
@@ -1141,18 +1183,26 @@ mod tests {
     const ROOT: &str = "/opt/cuate/install";
     const DATA: &str = "/opt/cuate/data";
 
-    fn help(agent: bool) -> String {
-        // As Cuate prints it: the agent scope on a line of its own, with its allowlist option.
+    fn help(agent: bool, bound: bool) -> String {
+        // As Cuate prints it: the agent scope on a line of its own, with its allowlist option, and a hook bound to an
+        // agent token's allowlist on a `hooks add` line of its own.
         let agent = if agent {
             "  token create --scope agent --name NAME --allow ENTRY [--allow ..] an agent token, held to the \
              conversations it allows\n"
         } else {
             ""
         };
+        let bound = if bound {
+            "  hooks add ID URL ... --allowlist-of TOKEN_ID                     an endpoint that hears only that agent \
+             token's chats\n"
+        } else {
+            ""
+        };
         format!(
             "usage: node server/src/main.js <command> [--data DIR]\n  token create --scope device|tooling|admin --name \
              NAME            print a new token, once\n{agent}  token create ... -- COMMAND [ARG...]   hand it to \
-             COMMAND on stdin instead\n"
+             COMMAND on stdin instead\n  hooks add ID URL [--events a,b|*] [--plaintext]                  add an \
+             endpoint; prints its secret and key, once\n{bound}"
         )
     }
 
@@ -1160,6 +1210,8 @@ mod tests {
     struct FakeMac {
         agents: RefCell<Vec<Value>>,
         agent_scope: bool,
+        /// `hooks add` takes `--allowlist-of` (azuretek/cuate#553).
+        hook_allowlist: bool,
         events: Vec<&'static str>,
         doctor_fails: bool,
         test_accepts: bool,
@@ -1168,6 +1220,10 @@ mod tests {
         checkout: RefCell<bool>,
         tokens: RefCell<Vec<(String, String, bool)>>,
         hooks: RefCell<Vec<(String, bool)>>,
+        /// Each agent token's allowlist, as Cuate read it from the `--allow` options.
+        allows: RefCell<BTreeMap<String, Vec<String>>>,
+        /// Each hook bound to a token's allowlist, and that token's id.
+        bound: RefCell<BTreeMap<String, String>>,
         calls: RefCell<Vec<Vec<String>>>,
     }
 
@@ -1180,6 +1236,7 @@ mod tests {
             FakeMac {
                 agents: RefCell::new(vec![]),
                 agent_scope: true,
+                hook_allowlist: true,
                 events: vec!["message.new", "message.edited", "reaction", "chat.read"],
                 doctor_fails: false,
                 test_accepts: true,
@@ -1188,6 +1245,8 @@ mod tests {
                 checkout: RefCell::new(false),
                 tokens: RefCell::new(vec![("t1".into(), "device".into(), true)]),
                 hooks: RefCell::new(vec![("phone".into(), true)]),
+                allows: RefCell::new(BTreeMap::new()),
+                bound: RefCell::new(BTreeMap::new()),
                 calls: RefCell::new(vec![]),
             }
         }
@@ -1238,7 +1297,7 @@ mod tests {
             let ok = |stdout: String| RunOutput { code: 0, stdout, stderr: String::new() };
             let fail = |stderr: &str| RunOutput { code: 1, stdout: String::new(), stderr: stderr.into() };
             match w.as_slice() {
-                ["help"] => ok(help(self.agent_scope)),
+                ["help"] => ok(help(self.agent_scope, self.hook_allowlist)),
                 ["init"] => ok("initialised\n".into()),
                 ["doctor"] if self.doctor_fails => RunOutput {
                     code: 1,
@@ -1269,14 +1328,31 @@ mod tests {
                         if self.paused { "paused" } else { "on" },
                     ))
                 }
-                ["token", "create", "--scope", scope, "--name", name, ..] => {
+                ["token", "create", "--scope", scope, "--name", name, rest @ ..] => {
                     if *scope == "agent" && !self.agent_scope {
                         return fail("scope must be one of device, tooling, admin");
                     }
+                    // As Cuate reads them: --allow given more than once keeps every value, each value may hold
+                    // several entries separated by commas, each entry is trimmed, and an empty one refuses the token.
+                    let mut entries = vec![];
+                    let mut i = 0;
+                    while i < rest.len() {
+                        if rest[i] == "--allow" {
+                            let value = rest.get(i + 1).filter(|v| !v.starts_with("--")).copied();
+                            i += usize::from(value.is_some());
+                            entries.extend(value.unwrap_or("").split(',').map(|e| e.trim().to_string()));
+                        }
+                        i += 1;
+                    }
+                    if *scope == "agent" && (entries.is_empty() || entries.iter().any(String::is_empty)) {
+                        return fail("\"\" is not a chat id, a phone number in international form or an email address");
+                    }
                     let id = format!("t{}", self.tokens.borrow().len() + 1);
                     self.tokens.borrow_mut().push((id.clone(), scope.to_string(), true));
+                    let allowed = format!("; allowed: {}", entries.join(", "));
+                    self.allows.borrow_mut().insert(id.clone(), entries);
                     assert_eq!(handoff, ["cat"], "the token is always handed off");
-                    ok(format!("{TOKEN}\ntoken {id} ({scope}) for {name} was handed to cat and not printed\n"))
+                    ok(format!("{TOKEN}\ntoken {id} ({scope}) for {name}{allowed} was handed to cat and not printed\n"))
                 }
                 ["token", "list"] => ok(self
                     .tokens
@@ -1298,13 +1374,31 @@ mod tests {
                     .iter()
                     .map(|(id, on)| format!("{id}  {}  https://x  events *\n", if *on { "active" } else { "disabled" }))
                     .collect()),
-                ["hooks", "add", id, url, "--events", events] => {
+                ["hooks", "add", id, url, "--events", events, rest @ ..] => {
                     assert!(url.starts_with("https://"));
                     assert_eq!(*events, "message.new,message.edited,reaction");
+                    let of = match rest {
+                        [] => None,
+                        ["--allowlist-of", token] => Some(token.to_string()),
+                        other => panic!("the fake Cuate does not know hooks add ... {other:?}"),
+                    };
+                    let mut bound = String::new();
+                    // A Cuate without --allowlist-of ignores an option it does not know, and the hook it adds hears
+                    // every chat, which is why nucleoctl reads the server's help before it adds one.
+                    if let (Some(token), true) = (of, self.hook_allowlist) {
+                        let agent = self.tokens.borrow().iter().any(|t| t.0 == token && t.1 == "agent" && t.2);
+                        if !agent {
+                            return fail(&format!(
+                                "--allowlist-of {token} is not an active agent token: token list names them"
+                            ));
+                        }
+                        bound = format!(", only for the conversations on the allowlist of token {token}");
+                        self.bound.borrow_mut().insert(id.to_string(), token);
+                    }
                     self.hooks.borrow_mut().push((id.to_string(), true));
                     ok(format!(
-                        "hook {id} added for {events}. These are shown once; store them with the receiver now:\nsecret \
-                         {SECRET}\nkey    k1 {KEY}\nthe running service reloaded its hooks: 2 of 2 active\n"
+                        "hook {id} added for {events}{bound}. These are shown once; store them with the receiver \
+                         now:\nsecret {SECRET}\nkey    k1 {KEY}\nthe running service reloaded its hooks: 2 of 2 active\n"
                     ))
                 }
                 ["hooks", "remove", id] => {
@@ -1515,9 +1609,13 @@ mod tests {
             "{out}"
         );
         assert!(
-            out.contains("hooks add nucleo-nucleo-gateway https://gateway.example.ts.net/webhooks/imessage/cuate"),
+            out.contains(
+                "hooks add nucleo-nucleo-gateway https://gateway.example.ts.net/webhooks/imessage/cuate --events \
+                 message.new,message.edited,reaction --allowlist-of TOKEN_ID"
+            ),
             "{out}"
         );
+        assert!(out.contains("bound to the new token's allowlist"), "{out}");
         assert!(out.contains("Nothing has changed. Run it again with --apply to connect."), "{out}");
         assert!(mac.changes().is_empty(), "{:?}", mac.changes());
         assert_eq!(*gw.config.borrow(), original());
@@ -1688,10 +1786,13 @@ mod tests {
             [
                 "token create --scope agent --name nucleo-nucleo-gateway --allow chat-family,chat-robin",
                 "hooks add nucleo-nucleo-gateway https://gateway.example.ts.net/webhooks/imessage/cuate --events \
-                 message.new,message.edited,reaction",
+                 message.new,message.edited,reaction --allowlist-of t2",
                 "hooks test nucleo-nucleo-gateway --event message.new",
             ]
         );
+        // The hook hears only the chats on the allowlist of the token this run made.
+        assert_eq!(mac.bound.borrow().get("nucleo-nucleo-gateway").map(String::as_str), Some("t2"));
+        assert!(mac.tokens.borrow().contains(&("t2".into(), "agent".into(), true)));
         assert!(mac.tokens.borrow().contains(&("t1".into(), "device".into(), true)));
         assert!(mac.hooks.borrow().contains(&("phone".into(), true)));
         // Every Cuate command ran on the server's own data folder, with the Node its LaunchAgent names.
@@ -1723,6 +1824,50 @@ mod tests {
         let err = r.unwrap_err().to_string();
         assert!(err.contains("does not send the hook events message.edited, reaction"), "{err}");
         assert!(mac.changes().is_empty());
+    }
+
+    #[test]
+    fn refuses_a_server_whose_hooks_cannot_be_bound_to_the_allowlist() {
+        // Cuate before azuretek/cuate#553 ignores --allowlist-of and would add a hook that hears every chat.
+        let mac = FakeMac { hook_allowlist: false, ..FakeMac::running() };
+        let gw = FakeGateway::with(original());
+        let root = state_dir();
+        for apply in [false, true] {
+            let (r, out) = connect_with(&mac, &gw, &root, &options(apply));
+            let err = r.unwrap_err().to_string();
+            assert!(err.contains("cannot bind a hook to a token's allowlist (hooks add --allowlist-of)"), "{err}");
+            assert!(err.contains("azuretek/cuate#553"), "{err}");
+            assert!(err.contains("nothing was changed"), "{err}");
+            assert!(err.contains("service update --release"), "{err}");
+            assert!(!out.contains("will:"), "no plan for a server that cannot do it: {out}");
+        }
+        assert!(mac.changes().is_empty(), "{:?}", mac.changes());
+        assert_eq!(*gw.config.borrow(), original());
+        assert!(gw.secrets.borrow().is_empty() && gw.backups.borrow().is_empty());
+        assert!(read_record(&root, "nucleo-gateway").unwrap().is_none());
+    }
+
+    #[test]
+    fn each_allow_entry_reaches_the_token_as_given() {
+        let mac = FakeMac::running();
+        let gw = FakeGateway::with(original());
+        let entries = ["+1 555 555 0100", "chat:42", "jordan@example.com"];
+        let o = Connect { allow: entries.iter().map(|e| e.to_string()).collect(), ..options(true) };
+        let (r, _) = connect_with(&mac, &gw, &state_dir(), &o);
+        r.unwrap();
+        assert_eq!(mac.allows.borrow().get("t2").cloned(), Some(strings(&entries)));
+
+        // An empty entry, from --allow a,,b or --allow '', is refused before the Mac is asked anything.
+        let mac = FakeMac::running();
+        let gw = FakeGateway::with(original());
+        for allow in [vec!["chat-family", ""], vec![" "]] {
+            let o = Connect { allow: strings(&allow), ..options(true) };
+            let (r, _) = connect_with(&mac, &gw, &state_dir(), &o);
+            let err = r.unwrap_err().to_string();
+            assert!(err.contains("an empty --allow entry"), "{err}");
+        }
+        assert!(mac.calls().is_empty(), "{:?}", mac.calls());
+        assert!(gw.secrets.borrow().is_empty());
     }
 
     #[test]
@@ -1857,8 +2002,10 @@ mod tests {
         assert_eq!(seen.sending, Some(false));
         assert_eq!((seen.installed.as_deref(), seen.updates.as_deref()), (Some("1.2.3"), Some("on")));
         assert_eq!(seen.tailnet.as_deref(), Some("https://m.example"));
-        assert_eq!(parse_help(&help(false)), (strings(&["device", "tooling", "admin"]), None));
-        assert_eq!(parse_help(&help(true)).1.as_deref(), Some("--allow"));
+        assert_eq!(parse_help(&help(false, false)), (strings(&["device", "tooling", "admin"]), None));
+        assert_eq!(parse_help(&help(true, true)).1.as_deref(), Some("--allow"));
+        assert!(parse_hook_allowlist(&help(true, true)));
+        assert!(!parse_hook_allowlist(&help(true, false)));
         let s = parse_agent(&agent("/x/current/server/src/main.js").to_string()).unwrap();
         assert_eq!(s.cli.install_root.as_deref(), Some("/x"));
         assert_eq!(s.cli.data.as_deref(), Some(DATA));
