@@ -6,6 +6,7 @@
 //! detached run is still going.
 
 mod build;
+mod cuate;
 mod docker;
 mod install;
 mod release;
@@ -14,6 +15,7 @@ mod runtime;
 mod secrets;
 mod self_update;
 mod spec;
+mod ssh;
 mod status;
 mod update;
 
@@ -219,6 +221,12 @@ enum Command {
         #[arg(long, value_enum, default_value_t)]
         format: spec::Format,
     },
+    /// Cuate's server on a Mac as the gateway's iMessage transport: install a new one or adopt the one that runs,
+    /// connect the gateway to it, check it, and disconnect. Every change is one of Cuate's own commands over ssh.
+    Cuate {
+        #[command(subcommand)]
+        action: CuateAction,
+    },
     /// Print the gateway's sign-in token.
     Token {
         /// The gateway container's name. Found by its image when there is only one.
@@ -286,6 +294,98 @@ enum EnvAction {
         names: Vec<String>,
         #[command(flatten)]
         roll: Roll,
+    },
+}
+
+#[derive(Subcommand)]
+enum CuateAction {
+    /// Set up a new Cuate server on a Mac with Cuate's own commands: a checkout if there is none, init, doctor (and
+    /// stop if it fails), service install, then service status. Refuses when a Cuate server already runs there; adopt
+    /// that one instead. Prints the plan; changes nothing without --apply.
+    Install {
+        /// The Mac, as ssh reaches it: user@host or a Host from the ssh config.
+        #[arg(long)]
+        host: String,
+        /// Run the server from a verified release under an install root, updated automatically, rather than from
+        /// the checkout.
+        #[arg(long)]
+        release: bool,
+        /// The Cuate release to install, such as 0.4.2-dev.7; implies --release.
+        #[arg(long, value_name = "V")]
+        version: Option<String>,
+        /// The server's data folder on the Mac; Cuate's default when omitted.
+        #[arg(long, value_name = "DIR")]
+        data: Option<String>,
+        /// The install root for --release; Cuate's default when omitted.
+        #[arg(long, value_name = "ROOT")]
+        install_root: Option<String>,
+        /// The Cuate checkout on the Mac, cloned there when it is missing.
+        #[arg(long, value_name = "DIR", default_value = cuate::DEFAULT_CHECKOUT)]
+        checkout: String,
+        /// Publish the server on the Mac's tailnet name with tailscale serve, so the gateway can reach it.
+        #[arg(long)]
+        tailscale: bool,
+        /// Install it, rather than only printing the plan.
+        #[arg(long)]
+        apply: bool,
+    },
+    /// Connect the gateway to the Cuate server that runs on the Mac, adopting it as it is: its version, data folder,
+    /// sending switch, update settings, tokens and other hooks are read and never changed. Creates a token with the
+    /// agent scope for the allowlist, adds a hook to the gateway's receiver, moves the token, hook secret and key
+    /// straight into the gateway's secret store, merges the cuate transport into the gateway's config after a dated
+    /// backup, and sends a test delivery. Prints the plan; changes nothing without --apply.
+    #[command(visible_alias = "adopt")]
+    Connect {
+        /// The Mac, as ssh reaches it: user@host or a Host from the ssh config.
+        #[arg(long)]
+        host: String,
+        /// The gateway container's name. Found by its image when there is only one.
+        #[arg(long)]
+        gateway: Option<String>,
+        /// The gateway's https address as the Mac reaches it, such as https://<the gateway's tailnet name>; Cuate
+        /// delivers to its iMessage receiver there.
+        #[arg(long, value_name = "URL")]
+        gateway_url: String,
+        /// The Cuate server's https address as the gateway reaches it. Its tailnet address when omitted.
+        #[arg(long, value_name = "URL")]
+        url: Option<String>,
+        /// The chats the token may read and send in, comma-separated or repeated.
+        #[arg(long, value_name = "CHATS", required = true, value_delimiter = ',')]
+        allow: Vec<String>,
+        /// The data folder of the server to use, when the Mac runs more than one.
+        #[arg(long, value_name = "DIR")]
+        data: Option<String>,
+        /// The install root of the server to use, when the Mac runs more than one.
+        #[arg(long, value_name = "ROOT")]
+        install_root: Option<String>,
+        /// Restart the gateway after the change. Without it the gateway is never restarted, and the output says
+        /// whether it needs to be.
+        #[arg(long)]
+        restart: bool,
+        /// Connect it, rather than only printing the plan.
+        #[arg(long)]
+        apply: bool,
+    },
+    /// Show both sides of the connection: the Cuate server as its own commands report it, Núcleo's token and hook
+    /// there, and the gateway's transport and secret store entries. Exits 3 when a part is missing.
+    Status {
+        /// The gateway container's name. Found by its image when there is only one.
+        #[arg(long)]
+        gateway: Option<String>,
+    },
+    /// Take back what connect made, and nothing else: the transport goes back to what it was (after a dated
+    /// backup), the secret store entries go, and Núcleo's hook and token are removed from the Cuate server, which
+    /// keeps running. Prints the plan; changes nothing without --apply.
+    Disconnect {
+        /// The gateway container's name. Found by its image when there is only one.
+        #[arg(long)]
+        gateway: Option<String>,
+        /// Restart the gateway after the change. Without it the gateway is never restarted.
+        #[arg(long)]
+        restart: bool,
+        /// Disconnect it, rather than only printing the plan.
+        #[arg(long)]
+        apply: bool,
     },
 }
 
@@ -664,6 +764,7 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
         }
         Command::Env { action } => env_command(action).await,
         Command::Secret { action } => secret_command(action).await,
+        Command::Cuate { action } => cuate_command(action).await,
         Command::Spec { container, format } => {
             let docker = docker::DockerRuntime::connect().await?;
             let name = gateway_name(&docker, container).await?;
@@ -851,6 +952,49 @@ async fn secret_command(action: SecretAction) -> anyhow::Result<ExitCode> {
             }
             secrets::remove(&docker, &gateway, &names).await?;
             println!("Removed {} from {gateway}'s secret store.", names.join(", "));
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+async fn cuate_command(action: CuateAction) -> anyhow::Result<ExitCode> {
+    let say = &mut |line: &str| println!("{line}");
+    let now = || runs::utc_stamp(std::time::SystemTime::now());
+    match action {
+        CuateAction::Install { host, release, version, data, install_root, checkout, tailscale, apply } => {
+            let mac = ssh::Ssh::new(&host)?;
+            let options = cuate::Install { release, version, data, install_root, checkout, tailscale, apply };
+            cuate::install(&mac, &options, say)?;
+        }
+        CuateAction::Connect { host, gateway, gateway_url, url, allow, data, install_root, restart, apply } => {
+            let mac = ssh::Ssh::new(&host)?;
+            let docker = docker::DockerRuntime::connect().await?;
+            let name = gateway_name(&docker, gateway).await?;
+            let gateway = cuate::DockerGateway::open(&docker, &name).await?;
+            let options = cuate::Connect { gateway_url, url, allow, data, install_root, restart, apply, now: now()? };
+            cuate::connect(&mac, &gateway, &runs::state_root()?, &options, say).await?;
+        }
+        CuateAction::Status { gateway } => {
+            let docker = docker::DockerRuntime::connect().await?;
+            let name = gateway_name(&docker, gateway).await?;
+            let record = cuate::read_record(&runs::state_root()?, &name)?
+                .with_context(|| format!("nucleoctl has not connected {name} to a Cuate server"))?;
+            let mac = ssh::Ssh::new(&record.host)?;
+            let gateway = cuate::DockerGateway::open(&docker, &name).await?;
+            if !cuate::status(&mac, &gateway, &record, say).await? {
+                return Ok(ExitCode::from(3));
+            }
+        }
+        CuateAction::Disconnect { gateway, restart, apply } => {
+            let docker = docker::DockerRuntime::connect().await?;
+            let name = gateway_name(&docker, gateway).await?;
+            let root = runs::state_root()?;
+            let record = cuate::read_record(&root, &name)?
+                .with_context(|| format!("nucleoctl has not connected {name} to a Cuate server"))?;
+            let mac = ssh::Ssh::new(&record.host)?;
+            let gateway = cuate::DockerGateway::open(&docker, &name).await?;
+            let options = cuate::Disconnect { restart, apply, now: now()? };
+            cuate::disconnect(&mac, &gateway, &root, &options, say).await?;
         }
     }
     Ok(ExitCode::SUCCESS)

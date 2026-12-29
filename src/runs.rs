@@ -134,12 +134,17 @@ fn write_state(dir: &Path, state: &str) -> anyhow::Result<()> {
     fs::rename(&tmp, dir.join("state")).with_context(|| format!("writing {}", dir.join("state").display()))
 }
 
+/// A UTC time as `20261217T231530Z`, which sorts as it reads, for ids and for the names of dated copies.
+pub fn utc_stamp(now: SystemTime) -> anyhow::Result<String> {
+    let (year, month, day, hour, minute, second) = civil(now.duration_since(UNIX_EPOCH)?.as_secs());
+    Ok(format!("{year:04}{month:02}{day:02}T{hour:02}{minute:02}{second:02}Z"))
+}
+
 /// A run id: the UTC time it started, then four random hex digits, so ids sort by start time.
 fn new_id(now: SystemTime) -> anyhow::Result<String> {
-    let (year, month, day, hour, minute, second) = civil(now.duration_since(UNIX_EPOCH)?.as_secs());
     let mut random = [0u8; 2];
     getrandom::fill(&mut random).map_err(|e| anyhow!("no randomness for a run id: {e}"))?;
-    Ok(format!("{year:04}{month:02}{day:02}T{hour:02}{minute:02}{second:02}Z-{:02x}{:02x}", random[0], random[1]))
+    Ok(format!("{}-{:02x}{:02x}", utc_stamp(now)?, random[0], random[1]))
 }
 
 fn valid_id(id: &str) -> bool {
