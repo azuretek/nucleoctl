@@ -200,14 +200,14 @@ $ nucleoctl update --spec compose.yaml --apply
 
 Every `cuate` command prints its plan and changes nothing unless you pass `--apply`. None of them restarts the gateway unless you pass `--restart`; each says whether a restart is needed. A gateway applies a channel change by itself unless its `gateway.reload.mode` is `off`.
 
-What you need first: ssh from this machine to the Mac without a password prompt (`ssh user@mac true` works), the Mac and the gateway on one tailnet, the gateway's Control UI published there over https (`tailscale serve`, see Remote access), and a Cuate release whose tokens have the `agent` scope.
+What you need first: ssh from this machine to the Mac without a password prompt (`ssh user@mac true` works), the Mac and the gateway on one tailnet, the gateway published there over https (`tailscale serve`, see Remote access), and a Cuate release whose tokens have the `agent` scope. Cuate delivers to the gateway's receiver at `POST /webhooks/imessage/cuate` on the address `--gateway-url` names. The receiver accepts deliveries only from tailnet or loopback addresses, so that address must be the gateway's origin on the tailnet (a `.ts.net` name, or an address in `100.64.0.0/10` or `fd7a:115c:a1e0::/48`) or on loopback. Anything else is refused before a change is made, and the error says why. See [Núcleo's Cuate transport](https://github.com/azuretek/nucleo/blob/main/docs/channels/imessage/cuate.md).
 
 #### Adopt the Cuate server you already run
 
 When the Mac already runs a Cuate server, `nucleoctl cuate adopt` takes it as it is. It finds the server's LaunchAgent, then reads its version, health (`doctor`), sending switch, update settings and tailnet address with Cuate's own commands. It never reinstalls, moves, updates or restarts the server, and never changes its data folder, its tokens, its hooks, its sending switch or its automatic updates. What it adds is one token and one hook, both Núcleo's own.
 
 ```
-$ nucleoctl cuate adopt --host robin@mac --gateway-url https://gateway.tailnet.example --allow chat-a,chat-b
+$ nucleoctl cuate adopt --host robin@mac --gateway-url https://gateway.example.ts.net --allow chat-a,chat-b
 Cuate server com.azuretek.cuate.server on robin@mac
   Code       ~/Library/Application Support/cuate-server-install/current/server/src/main.js
   Data       ~/Library/Application Support/cuate-server
@@ -215,11 +215,11 @@ Cuate server com.azuretek.cuate.server on robin@mac
   Running    yes, answering on 127.0.0.1:7447: yes
   Sending    on
   Updates    installed release 0.4.2-dev.7, automatic updates on
-  Tailnet    https://mac.tailnet.example
+  Tailnet    https://mac.example.ts.net
   Doctor     passed
 nucleoctl cuate connect will:
   1. Create a Cuate token with the agent scope for chat-a,chat-b and hand it on standard input straight into nucleo-gateway's secret store as CUATE_TOKEN, never printed: node .../main.js token create --scope agent --name nucleo-nucleo-gateway --allow chat-a,chat-b --data ... -- cat
-  2. Add the hook nucleo-nucleo-gateway for message.new,message.edited,reaction, delivering to https://gateway.tailnet.example/channels/imessage/cuate/hook, and move its secret and key straight into the secret store as CUATE_HOOK_SECRET and CUATE_HOOK_KEY: node .../main.js hooks add ...
+  2. Add the hook nucleo-nucleo-gateway for message.new,message.edited,reaction, delivering to https://gateway.example.ts.net/webhooks/imessage/cuate, and move its secret and key straight into the secret store as CUATE_HOOK_SECRET and CUATE_HOOK_KEY: node .../main.js hooks add ...
   3. Copy nucleo-gateway's config to .../.openclaw/openclaw.json.nucleoctl-20261229T183000Z.bak
   4. Merge into nucleo-gateway's config, keeping every other setting: {"channels":{"imessage":{"cuate":{...},"transport":"cuate"}}}
   5. Send one test delivery from Cuate to nucleo-gateway: node .../main.js hooks test nucleo-nucleo-gateway --event message.new --data ...
@@ -227,7 +227,7 @@ nucleoctl cuate connect will:
 No restart is needed: nucleo-gateway applies a channel change by itself.
 Nothing has changed. Run it again with --apply to connect.
 
-$ nucleoctl cuate adopt --host robin@mac --gateway-url https://gateway.tailnet.example --allow chat-a,chat-b --apply
+$ nucleoctl cuate adopt --host robin@mac --gateway-url https://gateway.example.ts.net --allow chat-a,chat-b --apply
 ...
 hook nucleo-nucleo-gateway accepted the test delivery: status 200 after 1 attempt
 
@@ -239,10 +239,11 @@ Connected: nucleo-gateway uses the Cuate server on robin@mac as its iMessage tra
 It refuses, and changes nothing, when:
 
 - the server is not running and answering, or `doctor` fails: it says what Cuate said, and leaves fixing it to you;
+- `--gateway-url` is not a tailnet or loopback origin: Cuate would deliver there, and the receiver would turn every delivery away;
 - the server is too old for Núcleo: it has no `agent` token scope, cannot limit a token to an allowlist, or does not send `message.new`, `message.edited` and `reaction`. It names the release needed and the Cuate command that would update the server (`service update --release` for an installed release, `service update` for a checkout), and does not run it. It never falls back to a token with the broader `device` scope;
 - the gateway already has a `channels.imessage.cuate` block, secret store entries called `CUATE_TOKEN`, `CUATE_HOOK_SECRET` or `CUATE_HOOK_KEY`, or is already connected; or the server already has a hook by the name it would add.
 
-How the secrets move: Cuate's `token create ... -- cat` hands the new token to `cat` on its standard input, so it comes back over ssh's standard output only; `hooks add` shows the hook's secret and encryption key once, on standard output. nucleoctl reads each from there and writes it straight into the gateway's secret store on standard input. None of them is in a command line, a log, nucleoctl's output, the gateway's config or a file on disk; the config holds only references to the store (`{ source: "store", provider: "default", id: "CUATE_TOKEN" }`). If any step after the token fails, the run takes back what it made: the store entries, the hook and the token.
+How the secrets move: Cuate's `token create ... -- cat` hands the new token to `cat` on its standard input, so it comes back over ssh's standard output only; `hooks add` shows the hook's secret and encryption key once, on standard output. The secret is stored as it is, one per line, and the key as Cuate prints it after `key`, `<kid> <key>`, which is the form the gateway's receiver reads. nucleoctl reads each from there and writes it straight into the gateway's secret store on standard input. None of them is in a command line, a log, nucleoctl's output, the gateway's config or a file on disk; the config holds only references to the store (`{ source: "store", provider: "default", id: "CUATE_TOKEN" }`). If any step after the token fails, the run takes back what it made: the store entries, the hook and the token.
 
 The merge sets `channels.imessage.transport` to `cuate` and adds `channels.imessage.cuate` with `url`, `tokenRef`, `hook.secretRef`, `hook.keyRef` and `catchUp: true`, through the gateway's own `config patch`, so every other setting stays. The config as it was is copied beside it first, as `openclaw.json.nucleoctl-<UTC time>.bak`. What `connect` made (no secret) is kept in nucleoctl's state folder under `cuate/<gateway>.json`, for `status` and `disconnect`.
 
@@ -253,7 +254,7 @@ On a Mac with no Cuate server yet, `nucleoctl cuate install` runs Cuate's setup 
 ```
 $ nucleoctl cuate install --host robin@mac --release --tailscale
 $ nucleoctl cuate install --host robin@mac --release --tailscale --apply
-$ nucleoctl cuate connect --host robin@mac --gateway-url https://gateway.tailnet.example --allow chat-a,chat-b --apply
+$ nucleoctl cuate connect --host robin@mac --gateway-url https://gateway.example.ts.net --allow chat-a,chat-b --apply
 ```
 
 `--release` (or `--version V` for one release exactly) runs the server from a verified release under an install root, which updates itself on the dev channel; without it the server runs from the checkout. `--data DIR` and `--install-root ROOT` pass Cuate's own options. `--tailscale` publishes the server on the Mac's tailnet name, which is the address the gateway uses. Sending starts off, as Cuate always starts it: switch it on, on the Mac, with `node <checkout>/server/src/main.js sending on` once reading works.

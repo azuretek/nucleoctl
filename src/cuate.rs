@@ -27,8 +27,9 @@ pub const SERVER_LABEL: &str = "com.azuretek.cuate.server";
 pub const REPOSITORY: &str = "https://github.com/azuretek/cuate";
 /// The checkout `install` uses, or makes, on the Mac.
 pub const DEFAULT_CHECKOUT: &str = "~/cuate";
-/// The path under the gateway's HTTP server that receives Cuate's hook deliveries, as Núcleo's iMessage docs name it.
-pub const HOOK_PATH: &str = "/channels/imessage/cuate/hook";
+/// The path on the gateway's origin that receives Cuate's hook deliveries, as Núcleo's
+/// `docs/channels/imessage/cuate.md` names it.
+pub const HOOK_PATH: &str = "/webhooks/imessage/cuate";
 /// The events Núcleo's iMessage channel needs from Cuate.
 pub const HOOK_EVENTS: [&str; 3] = ["message.new", "message.edited", "reaction"];
 /// The token scope Cuate gives an assistant: it reads and sends only in the chats its allowlist names.
@@ -545,16 +546,42 @@ fn say_plan(say: &mut dyn FnMut(&str), command: &str, verb: &str, steps: &[Strin
     say(&format!("Nothing has changed. Run it again with --apply to {verb}."));
 }
 
-/// The gateway's receiver URL for Cuate's deliveries.
+/// The gateway's receiver URL for Cuate's deliveries, on the gateway's origin. The receiver accepts a delivery only
+/// from a tailnet or loopback address, so an origin anywhere else is refused before anything changes: Cuate would
+/// deliver there, and every delivery would be turned away.
 pub fn hook_url(gateway_url: &str) -> anyhow::Result<String> {
-    let base = gateway_url.trim_end_matches('/');
-    if !base.starts_with("https://") || base.len() <= "https://".len() {
-        bail!(
-            "--gateway-url must be the gateway's https address that the Mac can reach, such as its tailnet name; \
-             Cuate sends hooks over https only"
-        );
+    let why = "the gateway's Cuate receiver accepts deliveries only from tailnet or loopback addresses, so \
+               --gateway-url must be the gateway's origin on the tailnet (a .ts.net name, or an address in \
+               100.64.0.0/10 or fd7a:115c:a1e0::/48) or on loopback";
+    let Some((scheme, rest)) = gateway_url.split_once("://") else {
+        bail!("{gateway_url} is not a URL: {why}");
+    };
+    let authority = rest.trim_end_matches('/');
+    if authority.is_empty() || authority.contains(['/', '?', '#', '@']) {
+        bail!("{gateway_url} is not an origin alone, and the receiver's path is fixed: {why}");
     }
-    Ok(format!("{base}{HOOK_PATH}"))
+    let host = match authority.strip_prefix('[') {
+        Some(v6) => v6.split(']').next().unwrap_or(""),
+        None => match authority.rsplit_once(':') {
+            Some((host, port)) if port.chars().all(|c| c.is_ascii_digit()) => host,
+            _ => authority,
+        },
+    }
+    .to_ascii_lowercase();
+    let loopback = host == "localhost"
+        || host.parse::<std::net::Ipv4Addr>().is_ok_and(|a| a.is_loopback())
+        || host.parse::<std::net::Ipv6Addr>().is_ok_and(|a| a.is_loopback());
+    let tailnet = (host.ends_with(".ts.net") && host.len() > ".ts.net".len())
+        || host.parse::<std::net::Ipv4Addr>().is_ok_and(|a| a.octets()[0] == 100 && (a.octets()[1] & 0xc0) == 0x40)
+        || host.parse::<std::net::Ipv6Addr>().is_ok_and(|a| a.segments()[..3] == [0xfd7a, 0x115c, 0xa1e0]);
+    match scheme {
+        "https" if loopback || tailnet => {}
+        "http" if loopback => {}
+        "http" => bail!("{gateway_url} is plain http off loopback, which Cuate does not deliver to: {why}"),
+        "https" => bail!("{host} is not a tailnet or loopback address: {why}"),
+        _ => bail!("{gateway_url} is not an http or https URL: {why}"),
+    }
+    Ok(format!("{scheme}://{authority}{HOOK_PATH}"))
 }
 
 /// The handed-off token and its id, from `token create ... -- cat`: `cat` prints the token, then Cuate says it was
@@ -575,7 +602,8 @@ fn parse_handoff(stdout: &str) -> anyhow::Result<(String, String)> {
     }
 }
 
-/// The new hook's secret and key from `hooks add`, which shows them once. Nothing of the output is ever repeated.
+/// The new hook's secret and key from `hooks add`, which shows them once. The key is kept as Cuate prints it after
+/// `key`, `<kid> <key>`, which is the form the gateway's receiver reads. Nothing of the output is ever repeated.
 fn parse_hook(stdout: &str) -> anyhow::Result<(String, String)> {
     let mut secret = None;
     let mut key = None;
@@ -583,7 +611,7 @@ fn parse_hook(stdout: &str) -> anyhow::Result<(String, String)> {
         let words: Vec<&str> = line.split_whitespace().collect();
         match words.as_slice() {
             ["secret", s] => secret = Some(s.to_string()),
-            ["key", _kid, k] => key = Some(k.to_string()),
+            ["key", kid, k] => key = Some(format!("{kid} {k}")),
             _ => {}
         }
     }
@@ -1114,11 +1142,17 @@ mod tests {
     const DATA: &str = "/opt/cuate/data";
 
     fn help(agent: bool) -> String {
-        let scopes = if agent { "device|tooling|admin|agent" } else { "device|tooling|admin" };
-        let allow = if agent { " [--allow CHATS]" } else { "" };
+        // As Cuate prints it: the agent scope on a line of its own, with its allowlist option.
+        let agent = if agent {
+            "  token create --scope agent --name NAME --allow ENTRY [--allow ..] an agent token, held to the \
+             conversations it allows\n"
+        } else {
+            ""
+        };
         format!(
-            "usage: node server/src/main.js <command> [--data DIR]\n  token create --scope {scopes} --name NAME{allow}   \
-             print a new token, once\n  token create ... -- COMMAND [ARG...]   hand it to COMMAND on stdin instead\n"
+            "usage: node server/src/main.js <command> [--data DIR]\n  token create --scope device|tooling|admin --name \
+             NAME            print a new token, once\n{agent}  token create ... -- COMMAND [ARG...]   hand it to \
+             COMMAND on stdin instead\n"
         )
     }
 
@@ -1439,7 +1473,7 @@ mod tests {
 
     fn options(apply: bool) -> Connect {
         Connect {
-            gateway_url: "https://gateway.tailnet.example/".into(),
+            gateway_url: "https://gateway.example.ts.net/".into(),
             url: None,
             allow: vec!["chat-family".into(), "chat-robin".into()],
             data: None,
@@ -1481,9 +1515,7 @@ mod tests {
             "{out}"
         );
         assert!(
-            out.contains(
-                "hooks add nucleo-nucleo-gateway https://gateway.tailnet.example/channels/imessage/cuate/hook"
-            ),
+            out.contains("hooks add nucleo-nucleo-gateway https://gateway.example.ts.net/webhooks/imessage/cuate"),
             "{out}"
         );
         assert!(out.contains("Nothing has changed. Run it again with --apply to connect."), "{out}");
@@ -1597,7 +1629,8 @@ mod tests {
         let store = gw.secrets.borrow();
         assert_eq!(store[TOKEN_SECRET], TOKEN.as_bytes());
         assert_eq!(store[HOOK_SECRET], SECRET.as_bytes());
-        assert_eq!(store[HOOK_KEY], KEY.as_bytes());
+        // The key as Cuate prints it after "key", kid first, as the gateway's receiver reads it.
+        assert_eq!(store[HOOK_KEY], format!("k1 {KEY}").as_bytes());
         // A failure says what failed without repeating Cuate's answer.
         assert!(!parse_hook("secret only-this").unwrap_err().to_string().contains("only-this"));
         assert!(!parse_handoff("first-held-line\nsecond-held-line\n").unwrap_err().to_string().contains("held-line"));
@@ -1654,7 +1687,7 @@ mod tests {
             mac.changes(),
             [
                 "token create --scope agent --name nucleo-nucleo-gateway --allow chat-family,chat-robin",
-                "hooks add nucleo-nucleo-gateway https://gateway.tailnet.example/channels/imessage/cuate/hook --events \
+                "hooks add nucleo-nucleo-gateway https://gateway.example.ts.net/webhooks/imessage/cuate --events \
                  message.new,message.edited,reaction",
                 "hooks test nucleo-nucleo-gateway --event message.new",
             ]
@@ -1741,6 +1774,37 @@ mod tests {
         assert!(mac.tokens.borrow().contains(&("t2".into(), "agent".into(), false)), "the token is revoked");
         assert_eq!(*mac.hooks.borrow(), [("phone".to_string(), true)]);
         assert!(read_record(&root, "nucleo-gateway").unwrap().is_none());
+    }
+
+    #[test]
+    fn refuses_a_gateway_address_off_the_tailnet_and_says_why() {
+        for url in [
+            "https://gateway.example.com",
+            "https://203.0.113.5",
+            "https://100.128.0.1",
+            "https://[2001:db8::1]",
+            "http://gateway.example.ts.net",
+            "https://gateway.example.ts.net/base",
+        ] {
+            let mac = FakeMac::running();
+            let gw = FakeGateway::with(original());
+            let o = Connect { gateway_url: url.into(), ..options(true) };
+            let (r, _) = connect_with(&mac, &gw, &state_dir(), &o);
+            let err = r.unwrap_err().to_string();
+            assert!(err.contains("accepts deliveries only from tailnet or loopback addresses"), "{url}: {err}");
+            assert!(mac.changes().is_empty(), "{url}: {:?}", mac.changes());
+            assert!(gw.secrets.borrow().is_empty() && gw.patches.borrow().is_empty());
+        }
+        for (url, hook) in [
+            ("https://gateway.example.ts.net", "https://gateway.example.ts.net/webhooks/imessage/cuate"),
+            ("https://Gateway.Example.TS.NET/", "https://Gateway.Example.TS.NET/webhooks/imessage/cuate"),
+            ("https://100.101.102.103:8443", "https://100.101.102.103:8443/webhooks/imessage/cuate"),
+            ("https://[fd7a:115c:a1e0::1]", "https://[fd7a:115c:a1e0::1]/webhooks/imessage/cuate"),
+            ("http://127.0.0.1:18789", "http://127.0.0.1:18789/webhooks/imessage/cuate"),
+            ("http://localhost:18789/", "http://localhost:18789/webhooks/imessage/cuate"),
+        ] {
+            assert_eq!(hook_url(url).unwrap(), hook, "{url}");
+        }
     }
 
     #[test]
