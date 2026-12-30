@@ -332,7 +332,8 @@ enum CuateAction {
     /// Connect the gateway to the Cuate server that runs on the Mac, adopting it as it is: its version, data folder,
     /// sending switch, update settings, tokens and other hooks are read and never changed. Creates a token with the
     /// agent scope for the allowlist, adds a hook to the gateway's receiver, moves the token, hook secret and key
-    /// straight into the gateway's secret store, merges the cuate transport into the gateway's config after a dated
+    /// straight into the gateway's secret store (or, with --secret-provider, through another of its secret providers),
+    /// merges the cuate transport into the gateway's config after a dated
     /// backup, and sends a test delivery. Prints the plan; changes nothing without --apply.
     #[command(visible_alias = "adopt")]
     Connect {
@@ -362,6 +363,15 @@ enum CuateAction {
         /// whether it needs to be.
         #[arg(long)]
         restart: bool,
+        /// Write the token, the hook secret and the key through this secret provider of the gateway's
+        /// (secrets.providers.ALIAS), such as onepassword, with the gateway's secrets put, instead of its secret
+        /// store; the config's references name it. Needs a Núcleo with secrets put.
+        #[arg(long, value_name = "ALIAS")]
+        secret_provider: Option<String>,
+        /// Put this before each secret's name to make its id in the provider, such as Vault/Cuate/ for one
+        /// 1Password item called Cuate in the vault Vault, with a field for each secret.
+        #[arg(long, value_name = "PREFIX", requires = "secret_provider")]
+        secret_id_prefix: Option<String>,
         /// Connect it, rather than only printing the plan.
         #[arg(long)]
         apply: bool,
@@ -966,12 +976,36 @@ async fn cuate_command(action: CuateAction) -> anyhow::Result<ExitCode> {
             let options = cuate::Install { release, version, data, install_root, checkout, tailscale, apply };
             cuate::install(&mac, &options, say)?;
         }
-        CuateAction::Connect { host, gateway, gateway_url, url, allow, data, install_root, restart, apply } => {
+        CuateAction::Connect {
+            host,
+            gateway,
+            gateway_url,
+            url,
+            allow,
+            data,
+            install_root,
+            restart,
+            secret_provider,
+            secret_id_prefix,
+            apply,
+        } => {
             let mac = ssh::Ssh::new(&host)?;
             let docker = docker::DockerRuntime::connect().await?;
             let name = gateway_name(&docker, gateway).await?;
             let gateway = cuate::DockerGateway::open(&docker, &name).await?;
-            let options = cuate::Connect { gateway_url, url, allow, data, install_root, restart, apply, now: now()? };
+            let secret_provider = secret_provider
+                .map(|alias| cuate::SecretChoice { alias, id_prefix: secret_id_prefix.unwrap_or_default() });
+            let options = cuate::Connect {
+                gateway_url,
+                url,
+                allow,
+                data,
+                install_root,
+                restart,
+                apply,
+                now: now()?,
+                secret_provider,
+            };
             cuate::connect(&mac, &gateway, &runs::state_root()?, &options, say).await?;
         }
         CuateAction::Status { gateway } => {

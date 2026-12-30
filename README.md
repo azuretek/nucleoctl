@@ -243,11 +243,28 @@ It refuses, and changes nothing, when:
 - the server is not running and answering, or `doctor` fails: it says what Cuate said, and leaves fixing it to you;
 - `--gateway-url` is not a tailnet or loopback origin: Cuate would deliver there, and the receiver would turn every delivery away;
 - the server is too old for Núcleo: it has no `agent` token scope, cannot limit a token to an allowlist, cannot bind a hook to a token's allowlist (`hooks add --allowlist-of`, from azuretek/cuate#553; an older `hooks add` ignores the option and would add a hook that hears every chat, so nucleoctl reads the server's `help` rather than trying it), or does not send `message.new`, `message.edited` and `reaction`. It names the release needed and the Cuate command that would update the server (`service update --release` for an installed release, `service update` for a checkout), and does not run it. It never falls back to a token with the broader `device` scope;
-- the gateway already has a `channels.imessage.cuate` block, secret store entries called `CUATE_TOKEN`, `CUATE_HOOK_SECRET` or `CUATE_HOOK_KEY`, or is already connected; or the server already has a hook by the name it would add.
+- the gateway already has a `channels.imessage.cuate` block, secret store entries called `CUATE_TOKEN`, `CUATE_HOOK_SECRET` or `CUATE_HOOK_KEY` (or, with `--secret-provider` naming a store provider, the ids it would write), or is already connected; or the server already has a hook by the name it would add.
 
 How the secrets move: Cuate's `token create ... -- cat` hands the new token to `cat` on its standard input, so it comes back over ssh's standard output only; `hooks add` shows the hook's secret and encryption key once, on standard output. The secret is stored as it is, one per line, and the key as Cuate prints it after `key`, `<kid> <key>`, which is the form the gateway's receiver reads. nucleoctl reads each from there and writes it straight into the gateway's secret store on standard input. None of them is in a command line, a log, nucleoctl's output, the gateway's config or a file on disk; the config holds only references to the store (`{ source: "store", provider: "default", id: "CUATE_TOKEN" }`). If any step after the token fails, the run takes back what it made: the store entries, the hook and the token.
 
 The merge sets `channels.imessage.transport` to `cuate` and adds `channels.imessage.cuate` with `url`, `tokenRef`, `hook.secretRef`, `hook.keyRef` and `catchUp: true`, through the gateway's own `config patch`, so every other setting stays. The config as it was is copied beside it first, as `openclaw.json.nucleoctl-<UTC time>.bak`. What `connect` made (no secret) is kept in nucleoctl's state folder under `cuate/<gateway>.json`, for `status` and `disconnect`.
+
+#### Keep the secrets in another of the gateway's secret providers
+
+`--secret-provider ALIAS` writes the token, the hook secret and the key through one of the gateway's own secret providers, `secrets.providers.ALIAS` in its config, instead of its secret store. A provider backed by a plugin, such as Núcleo's bundled `onepassword`, keeps them in that plugin's vault, so they sit beside the gateway's other credentials and nucleoctl is not tied to any one vault: the gateway chooses where each goes, and nucleoctl only names the provider. Each value goes from Cuate's standard output to the gateway's `secrets put --provider ALIAS ID` on its standard input, and never into an argument, nucleoctl's output, a log or a file. The config's references name the same provider, `{ source: "exec", provider: "onepassword", id: "Vault/cuate-gateway/CUATE_TOKEN" }` and so on, with the source the gateway's config gives the provider.
+
+`--secret-id-prefix PREFIX` is put before each name to make its id there. For `onepassword` an id is `<vault>/<item>/<field>`, so `--secret-id-prefix Vault/cuate-gateway/` keeps all three as fields of one item, `cuate-gateway`, in the vault `Vault`; the plugin creates the item the first time and replaces those fields on an existing one. An id cannot hold a space, so name the item without one.
+
+```
+$ nucleoctl cuate adopt --host robin@mac --gateway-url https://gateway.example.ts.net --allow chat-a,chat-b \
+    --secret-provider onepassword --secret-id-prefix Vault/cuate-gateway/
+...
+  1. Create a Cuate token with the agent scope for chat-a,chat-b and hand it on standard input straight into nucleo-gateway's secret provider onepassword through its secrets put, which creates or replaces each as Vault/cuate-gateway/CUATE_TOKEN, never printed: ...
+```
+
+It refuses, before anything is made, when the gateway's config has no provider by that name; when the provider is one the gateway reads but cannot write (`env`, `file`, or an `exec` provider with its own command rather than a plugin's); or when the gateway's Núcleo has no `secrets put`, naming the release that has it. Without `--secret-provider` nothing changes: the three go into the gateway's secret store and the references are `{ source: "store", provider: "default", ... }`, as before.
+
+A vault's entries cannot be listed or removed from here. So nucleoctl does not check for an existing entry first (pick a prefix nothing else uses), a failed run revokes the token and removes the hook but leaves what it already wrote, which opens nothing once the token is revoked, and `disconnect` leaves the three in the vault and says so. `status` names where they are without reading them back; the gateway's own channel status shows whether they resolve. A store provider other than the default is the store all the same, so there `disconnect` removes the entries as it does by default.
 
 #### Install a new Cuate server
 

@@ -60,6 +60,34 @@ pub async fn set<R: Runtime>(runtime: &R, container: &str, name: &str, kind: &st
     ok(runtime.exec_input(container, &command, value).await?, &format!("storing {name}")).map(|_| ())
 }
 
+/// Writes one value through the gateway's secret provider `provider` as `id` with its `secrets put`, the value on
+/// standard input. The gateway writes it where a reference `{ provider, id }` reads it: the store, or a vault
+/// through the provider's plugin.
+pub async fn put<R: Runtime>(
+    runtime: &R,
+    container: &str,
+    provider: &str,
+    id: &str,
+    value: &[u8],
+) -> anyhow::Result<()> {
+    if value.is_empty() {
+        bail!("the value for {id} is empty; a secret provider keeps no empty secret");
+    }
+    let command = cli(&["secrets", "put", "--provider", provider, id]);
+    ok(runtime.exec_input(container, &command, value).await?, &format!("writing {id} through {provider}")).map(|_| ())
+}
+
+/// Whether the gateway's CLI has `secrets put`. An older one answers `secrets put --help` with the help of
+/// `secrets` itself, so its usage line is what tells them apart.
+pub async fn can_put<R: Runtime>(runtime: &R, container: &str) -> anyhow::Result<bool> {
+    let run = runtime.exec(container, &cli(&["secrets", "put", "--help"]), &[]).await?;
+    Ok(has_put(&run))
+}
+
+fn has_put(run: &RunOutput) -> bool {
+    run.code == 0 && run.stdout.contains("secrets put") && run.stdout.contains("--provider")
+}
+
 /// Imports dotenv lines, handed to the store on standard input. Without a kind, each entry keeps its kind, and a
 /// new one is a secret when its name ends like a credential's (`_API_KEY`, `_TOKEN`, ...).
 pub async fn import<R: Runtime>(runtime: &R, container: &str, text: &[u8], kind: Option<&str>) -> anyhow::Result<()> {
@@ -120,6 +148,18 @@ pub fn render(entries: &[Entry]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tells_a_gateway_with_secrets_put_from_one_without() {
+        let run = |code, stdout: &str| RunOutput { code, stdout: stdout.into(), stderr: String::new() };
+        assert!(has_put(&run(
+            0,
+            "Usage: openclaw secrets put [options] <ID>\n\nOptions:\n  --provider <alias>  Provider alias\n"
+        )));
+        // An older CLI shows the help of secrets itself for an unknown subcommand, and exits 0.
+        assert!(!has_put(&run(0, "Usage: openclaw secrets [options] [command]\n\nCommands:\n  store\n  reload\n")));
+        assert!(!has_put(&run(1, "error: unknown command 'put'\n")));
+    }
 
     #[test]
     fn accepts_the_names_the_store_accepts() {
