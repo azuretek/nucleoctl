@@ -7,7 +7,8 @@
 //! other hooks are read and never changed.
 //!
 //! A Cuate token, hook secret or hook key travels only on a standard output or input: out of Cuate's command,
-//! through this process's memory, and into the gateway's secret store. It is never in an argument, a log, this
+//! through this process's memory, and into the gateway's secret store, or, with `--secret-provider`, through the
+//! gateway's `secrets put` into that provider, such as a vault. It is never in an argument, a log, this
 //! command's output or a file on disk. The gateway's config is merged, never replaced, after a dated copy of it is
 //! kept beside it.
 
@@ -34,6 +35,8 @@ pub const HOOK_PATH: &str = "/webhooks/imessage/cuate";
 pub const HOOK_EVENTS: [&str; 3] = ["message.new", "message.edited", "reaction"];
 /// The token scope Cuate gives an assistant: it reads and sends only in the chats its allowlist names.
 pub const SCOPE: &str = "agent";
+/// The Núcleo release whose gateway has `secrets put`, which `--secret-provider` needs.
+pub const SECRETS_PUT_NUCLEO: &str = "0.0.1-dev.190";
 /// The secret store entries the gateway's config refers to.
 pub const TOKEN_SECRET: &str = "CUATE_TOKEN";
 pub const HOOK_SECRET: &str = "CUATE_HOOK_SECRET";
@@ -390,6 +393,10 @@ pub trait Gateway {
     async fn secret_names(&self) -> anyhow::Result<Vec<String>>;
     async fn set_secret(&self, name: &str, value: &[u8]) -> anyhow::Result<()>;
     async fn remove_secrets(&self, names: &[String]) -> anyhow::Result<()>;
+    /// Whether the gateway can write a secret through any of its secret providers (`secrets put`).
+    async fn can_put_secret(&self) -> anyhow::Result<bool>;
+    /// Writes one value through the gateway's secret provider `provider` as `id`, on standard input.
+    async fn put_secret(&self, provider: &str, id: &str, value: &[u8]) -> anyhow::Result<()>;
     async fn restart(&self) -> anyhow::Result<()>;
 }
 
@@ -458,6 +465,14 @@ impl<R: Runtime> Gateway for DockerGateway<'_, R> {
         crate::secrets::remove(self.runtime, &self.name, names).await
     }
 
+    async fn can_put_secret(&self) -> anyhow::Result<bool> {
+        crate::secrets::can_put(self.runtime, &self.name).await
+    }
+
+    async fn put_secret(&self, provider: &str, id: &str, value: &[u8]) -> anyhow::Result<()> {
+        crate::secrets::put(self.runtime, &self.name, provider, id, value).await
+    }
+
     async fn restart(&self) -> anyhow::Result<()> {
         self.runtime.stop(&self.name).await?;
         self.runtime.start(&self.name).await?;
@@ -477,7 +492,11 @@ pub struct Record {
     pub hook_url: String,
     pub token_id: String,
     pub hook_id: String,
+    /// The secret store entries `connect` made, which `disconnect` removes.
     pub secrets: Vec<String>,
+    /// The gateway's secret provider the three were written through; none for the secret store's default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<SecretProvider>,
     /// `channels.imessage.transport` before `connect`, which `disconnect` puts back; `None` when it was unset.
     pub previous_transport: Option<String>,
     /// The copy of the gateway's config taken before `connect` changed it.
@@ -516,18 +535,97 @@ fn remove_record(root: &Path, gateway: &str) -> anyhow::Result<()> {
     std::fs::remove_file(&path).with_context(|| format!("removing {}", path.display()))
 }
 
-fn store_ref(id: &str) -> Value {
-    json!({"source": "store", "provider": "default", "id": id})
+/// A reference to where `name` is kept: the secret store's default provider, or the chosen provider.
+fn secret_ref(provider: Option<&SecretProvider>, name: &str) -> Value {
+    match provider {
+        None => json!({"source": "store", "provider": "default", "id": name}),
+        Some(p) => json!({"source": p.source, "provider": p.alias, "id": p.id(name)}),
+    }
 }
 
-/// The merge `connect` makes: the cuate transport and its block, every secret a reference into the store.
-pub fn connect_patch(url: &str) -> Value {
+/// `--secret-provider ALIAS` and `--secret-id-prefix PREFIX`: write the token, the hook secret and the key through
+/// one of the gateway's secret providers instead of its secret store.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SecretChoice {
+    pub alias: String,
+    pub id_prefix: String,
+}
+
+/// The gateway's secret provider the three secrets are written through, as the gateway's config names it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SecretProvider {
+    pub alias: String,
+    /// The provider's source in the gateway's config, which each reference names: `store` or `exec`.
+    pub source: String,
+    /// Put before each secret's name to make its id in the provider.
+    pub id_prefix: String,
+}
+
+impl SecretProvider {
+    /// The id `name` has in the provider.
+    pub fn id(&self, name: &str) -> String {
+        format!("{}{name}", self.id_prefix)
+    }
+
+    /// A store provider's entries are taken back with the store's own commands; nucleoctl cannot remove what a
+    /// vault keeps.
+    pub fn removable(&self) -> bool {
+        self.source == "store"
+    }
+}
+
+/// Which source the gateway's config gives `choice.alias`, refusing a provider the gateway reads but cannot write.
+pub fn secret_provider(config: &Value, choice: &SecretChoice, gw: &str) -> anyhow::Result<SecretProvider> {
+    let alias = choice.alias.as_str();
+    let b = alias.as_bytes();
+    if b.is_empty()
+        || b.len() > 64
+        || !b[0].is_ascii_lowercase()
+        || !b.iter().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'_' || *c == b'-')
+    {
+        bail!(
+            "{alias:?} is not a secret provider alias; aliases are a small letter, then small letters, digits, - and _"
+        );
+    }
+    let configured = config.pointer(&format!("/secrets/providers/{alias}"));
+    let default_store = config.pointer("/secrets/defaults/store").and_then(Value::as_str).unwrap_or("default");
+    let source = match configured.and_then(|p| p.get("source")).and_then(Value::as_str) {
+        Some(source) => source,
+        None if configured.is_none() && alias == default_store => "store",
+        None => bail!(
+            "{gw}'s config has no secret provider {alias} (secrets.providers.{alias}); add it first, or leave out \
+             --secret-provider to use the secret store"
+        ),
+    };
+    match source {
+        "store" => {}
+        "exec" if configured.and_then(|p| p.get("pluginIntegration")).is_some() => {}
+        "exec" => bail!(
+            "{alias} is a manual exec provider on {gw}: the gateway reads it with its command but cannot write it. Use \
+             a plugin provider, such as onepassword, or a store provider"
+        ),
+        other => bail!(
+            "{alias} is an {other} provider on {gw}, which the gateway reads but cannot write. Use a plugin provider, \
+             such as onepassword, or a store provider"
+        ),
+    }
+    let provider = SecretProvider { alias: alias.into(), source: source.into(), id_prefix: choice.id_prefix.clone() };
+    if provider.removable() {
+        for name in [TOKEN_SECRET, HOOK_SECRET, HOOK_KEY] {
+            crate::secrets::check_name(&provider.id(name))?;
+        }
+    }
+    Ok(provider)
+}
+
+/// The merge `connect` makes: the cuate transport and its block, every secret a reference to where it is kept.
+pub fn connect_patch(url: &str, provider: Option<&SecretProvider>) -> Value {
     json!({"channels": {"imessage": {
         "transport": "cuate",
         "cuate": {
             "url": url,
-            "tokenRef": store_ref(TOKEN_SECRET),
-            "hook": {"secretRef": store_ref(HOOK_SECRET), "keyRef": store_ref(HOOK_KEY)},
+            "tokenRef": secret_ref(provider, TOKEN_SECRET),
+            "hook": {"secretRef": secret_ref(provider, HOOK_SECRET), "keyRef": secret_ref(provider, HOOK_KEY)},
             "catchUp": true,
         },
     }}})
@@ -776,6 +874,8 @@ pub struct Connect {
     pub restart: bool,
     pub apply: bool,
     pub now: String,
+    /// Where the three secrets go instead of the secret store, when given.
+    pub secret_provider: Option<SecretChoice>,
 }
 
 /// What `connect` has made so far, so a failure partway takes it back.
@@ -783,7 +883,10 @@ pub struct Connect {
 struct Made {
     token: Option<String>,
     hook: Option<String>,
+    /// Secret store entries, which can be removed.
     secrets: Vec<String>,
+    /// Ids written through a provider nucleoctl cannot remove from, such as a vault.
+    kept: Vec<String>,
 }
 
 /// Connects a gateway to the Cuate server that runs on the Mac, adopting it as it is.
@@ -875,8 +978,22 @@ pub async fn connect<G: Gateway>(
         bail!("{gw}'s config already has a channels.imessage.cuate block; nucleoctl changes only one it made itself");
     }
     let previous = config.pointer("/channels/imessage/transport").and_then(Value::as_str).map(str::to_string);
-    let names = [TOKEN_SECRET, HOOK_SECRET, HOOK_KEY].map(String::from);
-    let existing = gateway.secret_names().await?;
+    let provider = o.secret_provider.as_ref().map(|c| secret_provider(&config, c, &gw)).transpose()?;
+    if provider.is_some() && !gateway.can_put_secret().await? {
+        bail!(
+            "{gw}'s Núcleo cannot write a secret through a provider, so nothing was changed: --secret-provider needs \
+             its secrets put, which Núcleo {SECRETS_PUT_NUCLEO} and later have. Update the gateway first, or leave out \
+             --secret-provider to keep the secrets in its secret store"
+        );
+    }
+    let place = |name: &str| match &provider {
+        None => name.to_string(),
+        Some(p) => p.id(name),
+    };
+    // A vault cannot be listed from here; the plan says secrets put creates or replaces its entries.
+    let names = [TOKEN_SECRET, HOOK_SECRET, HOOK_KEY].map(place);
+    let existing =
+        if provider.as_ref().is_none_or(SecretProvider::removable) { gateway.secret_names().await? } else { vec![] };
     let clash: Vec<&String> = names.iter().filter(|n| existing.contains(n)).collect();
     if !clash.is_empty() {
         bail!(
@@ -894,17 +1011,28 @@ pub async fn connect<G: Gateway>(
         service.cli.command(&["hooks", "add", &id, &hook_url, "--events", &events, HOOK_ALLOWLIST_FLAG, token_id])
     };
     let test_cmd = service.cli.command(&["hooks", "test", &id, "--event", "message.new"]);
-    let patch = connect_patch(&url);
+    let patch = connect_patch(&url, provider.as_ref());
+    let (into, into_short) = match &provider {
+        None => (format!("{gw}'s secret store"), "the secret store".to_string()),
+        Some(p) => {
+            let into =
+                format!("{gw}'s secret provider {} through its secrets put, which creates or replaces each", p.alias);
+            (into.clone(), into)
+        }
+    };
     let mut steps = vec![
         format!(
-            "Create a Cuate token with the agent scope for {allow} and hand it on standard input straight into {gw}'s \
-             secret store as {TOKEN_SECRET}, never printed: {}",
+            "Create a Cuate token with the agent scope for {allow} and hand it on standard input straight into {into} \
+             as {}, never printed: {}",
+            names[0],
             shown(&token_cmd)
         ),
         format!(
             "Add the hook {id} for {events}, bound to the new token's allowlist so it delivers only events from those \
-             chats, delivering to {hook_url}, and move its secret and key straight into the secret store as \
-             {HOOK_SECRET} and {HOOK_KEY} ({TOKEN_ID_PLACEHOLDER} is the id token create prints): {}",
+             chats, delivering to {hook_url}, and move its secret and key straight into {into_short} as {} and {} \
+             ({TOKEN_ID_PLACEHOLDER} is the id token create prints): {}",
+            names[1],
+            names[2],
             shown(&hook_cmd(TOKEN_ID_PLACEHOLDER))
         ),
         format!("Copy {gw}'s config to {}.nucleoctl-{}.bak", gateway.config_path(), o.now),
@@ -926,7 +1054,8 @@ pub async fn connect<G: Gateway>(
     }
 
     let mut made = Made::default();
-    let outcome = make_connection(remote, gateway, &token_cmd, &hook_cmd, &patch, o, &mut made, say).await;
+    let outcome =
+        make_connection(remote, gateway, provider.as_ref(), &token_cmd, &hook_cmd, &patch, o, &mut made, say).await;
     let backup = match outcome {
         Ok(backup) => backup,
         Err(err) => {
@@ -944,6 +1073,7 @@ pub async fn connect<G: Gateway>(
         token_id: made.token.clone().unwrap_or_default(),
         hook_id: id.clone(),
         secrets: made.secrets.clone(),
+        provider: provider.clone(),
         previous_transport: previous,
         backup: backup.clone(),
         connected_at: o.now.clone(),
@@ -980,10 +1110,33 @@ pub async fn connect<G: Gateway>(
     Ok(())
 }
 
+/// Hands one secret to where it is kept, and notes what it made there.
+async fn keep<G: Gateway>(
+    gateway: &G,
+    provider: Option<&SecretProvider>,
+    name: &str,
+    value: &[u8],
+    made: &mut Made,
+) -> anyhow::Result<()> {
+    match provider {
+        None => {
+            gateway.set_secret(name, value).await?;
+            made.secrets.push(name.into());
+        }
+        Some(p) => {
+            let id = p.id(name);
+            gateway.put_secret(&p.alias, &id, value).await?;
+            if p.removable() { made.secrets.push(id) } else { made.kept.push(id) }
+        }
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn make_connection<G: Gateway>(
     remote: &dyn Remote,
     gateway: &G,
+    provider: Option<&SecretProvider>,
     token_cmd: &[String],
     hook_cmd: &dyn Fn(&str) -> Vec<String>,
     patch: &Value,
@@ -1005,21 +1158,34 @@ async fn make_connection<G: Gateway>(
     };
     let hook_cmd = hook_cmd(&token_id);
     made.token = Some(token_id);
-    gateway.set_secret(TOKEN_SECRET, token.as_bytes()).await?;
+    keep(gateway, provider, TOKEN_SECRET, token.as_bytes(), made).await?;
     drop(token);
-    made.secrets.push(TOKEN_SECRET.into());
-    say(&format!("Stored the token in {}'s secret store as {TOKEN_SECRET}", gateway.name()));
+    match provider {
+        None => say(&format!("Stored the token in {}'s secret store as {TOKEN_SECRET}", gateway.name())),
+        Some(p) => say(&format!(
+            "Wrote the token through {}'s secret provider {} as {}",
+            gateway.name(),
+            p.alias,
+            p.id(TOKEN_SECRET)
+        )),
+    }
 
     say("Adding the hook");
     let out = checked(remote.run(&hook_cmd, None, QUICK)?, "hooks add")?;
     made.hook = hook_cmd.get(4).cloned();
     let (secret, key) = parse_hook(&out.stdout)?;
-    gateway.set_secret(HOOK_SECRET, secret.as_bytes()).await?;
-    made.secrets.push(HOOK_SECRET.into());
-    gateway.set_secret(HOOK_KEY, key.as_bytes()).await?;
-    made.secrets.push(HOOK_KEY.into());
+    keep(gateway, provider, HOOK_SECRET, secret.as_bytes(), made).await?;
+    keep(gateway, provider, HOOK_KEY, key.as_bytes(), made).await?;
     drop((secret, key));
-    say(&format!("Stored the hook's secret and key as {HOOK_SECRET} and {HOOK_KEY}"));
+    match provider {
+        None => say(&format!("Stored the hook's secret and key as {HOOK_SECRET} and {HOOK_KEY}")),
+        Some(p) => say(&format!(
+            "Wrote the hook's secret and key through {} as {} and {}",
+            p.alias,
+            p.id(HOOK_SECRET),
+            p.id(HOOK_KEY)
+        )),
+    }
 
     let backup = gateway.backup_config(&o.now).await?;
     gateway.patch_config(patch).await?;
@@ -1032,6 +1198,13 @@ async fn undo<G: Gateway>(remote: &dyn Remote, gateway: &G, service: &Service, m
             Ok(()) => say(&format!("  removed {} from the secret store", made.secrets.join(", "))),
             Err(err) => say(&format!("  could not remove {}: {err:#}", made.secrets.join(", "))),
         }
+    }
+    if !made.kept.is_empty() {
+        say(&format!(
+            "  left {} where the secret provider wrote them: nucleoctl cannot remove from it, and they open nothing \
+             once the token is revoked and the hook removed",
+            made.kept.join(", ")
+        ));
     }
     if let Some(hook) = &made.hook {
         match remote.run(&service.cli.command(&["hooks", "remove", hook]), None, QUICK) {
@@ -1077,15 +1250,22 @@ pub async fn status<G: Gateway>(
     let config = gateway.config().await?;
     let transport =
         config.pointer("/channels/imessage/transport").and_then(Value::as_str).unwrap_or("imsg (the default)");
-    let names = gateway.secret_names().await?;
+    let names = if record.secrets.is_empty() { vec![] } else { gateway.secret_names().await? };
     let absent: Vec<&String> = record.secrets.iter().filter(|n| !names.contains(n)).collect();
+    let vault = record.provider.as_ref().filter(|p| !p.removable());
     say(&format!("Gateway {}", record.gateway));
     say(&format!("  Transport  {transport}"));
     say(&format!("  Token      {} ({token})", record.token_id));
     say(&format!("  Hook       {} ({hook}) to {}", record.hook_id, record.hook_url));
     say(&format!(
         "  Secrets    {}",
-        if absent.is_empty() {
+        if let Some(p) = vault {
+            format!(
+                "{} through the secret provider {}, which nucleoctl cannot read back",
+                [TOKEN_SECRET, HOOK_SECRET, HOOK_KEY].map(|n| p.id(n)).join(", "),
+                p.alias
+            )
+        } else if absent.is_empty() {
             format!("{} in the secret store", record.secrets.join(", "))
         } else {
             format!("missing {}", absent.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(", "))
@@ -1126,6 +1306,11 @@ pub async fn disconnect<G: Gateway>(
     let patch = disconnect_patch(record.previous_transport.as_deref());
     let remove_hook = record.service.cli.command(&["hooks", "remove", &record.hook_id]);
     let revoke = record.service.cli.command(&["token", "revoke", &record.token_id]);
+    let kept = record
+        .provider
+        .as_ref()
+        .filter(|p| !p.removable())
+        .map(|p| ([TOKEN_SECRET, HOOK_SECRET, HOOK_KEY].map(|n| p.id(n)).join(", "), p.alias.clone()));
     let mut steps = vec![
         format!("Copy {gw}'s config to {}.nucleoctl-{}.bak", gateway.config_path(), o.now),
         format!(
@@ -1133,7 +1318,13 @@ pub async fn disconnect<G: Gateway>(
              block goes: {patch}",
             record.previous_transport.as_deref().unwrap_or("its default, imsg")
         ),
-        format!("Remove {} from {gw}'s secret store", record.secrets.join(", ")),
+        match &kept {
+            None => format!("Remove {} from {gw}'s secret store", record.secrets.join(", ")),
+            Some((ids, alias)) => format!(
+                "Leave {ids} in {gw}'s secret provider {alias}: nucleoctl cannot remove from it, and they open nothing \
+                 once the token is revoked and the hook removed"
+            ),
+        },
         format!("Remove the hook {} on {}: {}", record.hook_id, record.host, shown(&remove_hook)),
         format!("Revoke the token {} on {}: {}", record.token_id, record.host, shown(&revoke)),
     ];
@@ -1149,8 +1340,13 @@ pub async fn disconnect<G: Gateway>(
     let backup = gateway.backup_config(&o.now).await?;
     gateway.patch_config(&patch).await?;
     say(&format!("Put {gw}'s transport back; the old config is kept at {backup}"));
-    gateway.remove_secrets(&record.secrets).await?;
-    say(&format!("Removed {} from the secret store", record.secrets.join(", ")));
+    if !record.secrets.is_empty() {
+        gateway.remove_secrets(&record.secrets).await?;
+        say(&format!("Removed {} from the secret store", record.secrets.join(", ")));
+    }
+    if let Some((ids, alias)) = &kept {
+        say(&format!("Left {ids} in the secret provider {alias}; remove them there once nothing needs them"));
+    }
     let out = remote.run(&remove_hook, None, QUICK)?;
     // A hook already removed by hand is gone either way.
     if out.code != 0 && !out.stderr.contains("no hook") {
@@ -1471,6 +1667,10 @@ mod tests {
         backups: RefCell<Vec<(String, Value)>>,
         secrets: RefCell<BTreeMap<String, Vec<u8>>>,
         fail_secret: Option<&'static str>,
+        /// What `secrets put` was handed: the provider, the id and the value.
+        puts: RefCell<Vec<(String, String, Vec<u8>)>>,
+        can_put: bool,
+        fail_put: Option<&'static str>,
         restarts: RefCell<u32>,
         patches: RefCell<Vec<Value>>,
     }
@@ -1500,6 +1700,9 @@ mod tests {
                 backups: RefCell::new(vec![]),
                 secrets: RefCell::new(BTreeMap::new()),
                 fail_secret: None,
+                puts: RefCell::new(vec![]),
+                can_put: true,
+                fail_put: None,
                 restarts: RefCell::new(0),
                 patches: RefCell::new(vec![]),
             }
@@ -1542,6 +1745,16 @@ mod tests {
             }
             Ok(())
         }
+        async fn can_put_secret(&self) -> anyhow::Result<bool> {
+            Ok(self.can_put)
+        }
+        async fn put_secret(&self, provider: &str, id: &str, value: &[u8]) -> anyhow::Result<()> {
+            if self.fail_put.is_some_and(|name| id.ends_with(name)) {
+                bail!("the provider refused {id}");
+            }
+            self.puts.borrow_mut().push((provider.into(), id.into(), value.to_vec()));
+            Ok(())
+        }
         async fn restart(&self) -> anyhow::Result<()> {
             *self.restarts.borrow_mut() += 1;
             Ok(())
@@ -1575,6 +1788,7 @@ mod tests {
             restart: false,
             apply,
             now: "20261229T183000Z".into(),
+            secret_provider: None,
         }
     }
 
@@ -1985,6 +2199,163 @@ mod tests {
         assert!(out.contains("Transport  cuate") && out.contains("Token      t2 (active)"), "{out}");
         mac.cuate(&["token".into(), "revoke".into(), "t2".into()], &[]);
         assert!(!block_on(status(&mac, &gw, &record, &mut |_| {})).unwrap());
+    }
+
+    fn with_vault() -> Value {
+        let mut config = original();
+        config["secrets"] = json!({"providers": {"onepassword": {
+            "source": "exec",
+            "pluginIntegration": {"pluginId": "onepassword", "integrationId": "onepassword"},
+        }}});
+        config
+    }
+
+    fn through(alias: &str, prefix: &str, apply: bool) -> Connect {
+        Connect {
+            secret_provider: Some(SecretChoice { alias: alias.into(), id_prefix: prefix.into() }),
+            ..options(apply)
+        }
+    }
+
+    fn vault_ref(name: &str) -> Value {
+        json!({"source": "exec", "provider": "onepassword", "id": format!("Automation/Cuate/{name}")})
+    }
+
+    #[test]
+    fn a_secret_provider_gets_each_secret_through_secrets_put_and_the_refs_name_it() {
+        let mac = FakeMac::running();
+        let gw = FakeGateway::with(with_vault());
+        let root = state_dir();
+        let (r, out) = connect_with(&mac, &gw, &root, &through("onepassword", "Automation/Cuate/", true));
+        r.unwrap();
+        assert_eq!(
+            *gw.puts.borrow(),
+            [
+                ("onepassword".to_string(), "Automation/Cuate/CUATE_TOKEN".to_string(), TOKEN.as_bytes().to_vec()),
+                ("onepassword".into(), "Automation/Cuate/CUATE_HOOK_SECRET".into(), SECRET.as_bytes().to_vec()),
+                ("onepassword".into(), "Automation/Cuate/CUATE_HOOK_KEY".into(), format!("k1 {KEY}").into_bytes()),
+            ]
+        );
+        assert!(gw.secrets.borrow().is_empty(), "the secret store is not touched");
+        let block = gw.config.borrow()["channels"]["imessage"]["cuate"].clone();
+        assert_eq!(block["tokenRef"], vault_ref(TOKEN_SECRET));
+        assert_eq!(block["hook"]["secretRef"], vault_ref(HOOK_SECRET));
+        assert_eq!(block["hook"]["keyRef"], vault_ref(HOOK_KEY));
+        let saved = std::fs::read_to_string(root.join("cuate/nucleo-gateway.json")).unwrap();
+        let argv = format!("{:?}", mac.calls());
+        let patches = format!("{:?}", gw.patches.borrow());
+        for secret in [TOKEN, SECRET, KEY] {
+            assert!(!out.contains(secret), "{secret} in the output: {out}");
+            assert!(!argv.contains(secret), "{secret} in an argument: {argv}");
+            assert!(!saved.contains(secret), "{secret} in the record: {saved}");
+            assert!(!patches.contains(secret), "{secret} in the config: {patches}");
+        }
+        let record = read_record(&root, "nucleo-gateway").unwrap().unwrap();
+        assert_eq!(record.provider.map(|p| (p.alias, p.source)), Some(("onepassword".into(), "exec".into())));
+        assert!(record.secrets.is_empty(), "nothing in the store to take back");
+    }
+
+    #[test]
+    fn without_a_secret_provider_the_refs_stay_in_the_store_and_secrets_put_is_never_used() {
+        let mac = FakeMac::running();
+        let gw = FakeGateway { can_put: false, ..FakeGateway::with(original()) };
+        connect_with(&mac, &gw, &state_dir(), &options(true)).0.unwrap();
+        assert!(gw.puts.borrow().is_empty());
+        assert_eq!(gw.secrets.borrow().len(), 3);
+        assert_eq!(
+            gw.config.borrow()["channels"]["imessage"]["cuate"]["tokenRef"],
+            json!({"source": "store", "provider": "default", "id": "CUATE_TOKEN"})
+        );
+    }
+
+    #[test]
+    fn a_store_provider_alias_is_written_through_secrets_put_and_kept_for_disconnect() {
+        let mut config = original();
+        config["secrets"] = json!({"providers": {"team": {"source": "store"}}});
+        let mac = FakeMac::running();
+        let gw = FakeGateway::with(config);
+        let root = state_dir();
+        connect_with(&mac, &gw, &root, &through("team", "", true)).0.unwrap();
+        assert_eq!(
+            gw.puts.borrow().iter().map(|p| p.1.as_str()).collect::<Vec<_>>(),
+            [TOKEN_SECRET, HOOK_SECRET, HOOK_KEY]
+        );
+        assert_eq!(
+            gw.config.borrow()["channels"]["imessage"]["cuate"]["tokenRef"],
+            json!({"source": "store", "provider": "team", "id": "CUATE_TOKEN"})
+        );
+        let record = read_record(&root, "nucleo-gateway").unwrap().unwrap();
+        assert_eq!(record.secrets, [TOKEN_SECRET, HOOK_SECRET, HOOK_KEY]);
+    }
+
+    #[test]
+    fn refuses_a_secret_provider_on_a_gateway_without_secrets_put_and_names_the_release() {
+        let mac = FakeMac::running();
+        let gw = FakeGateway { can_put: false, ..FakeGateway::with(with_vault()) };
+        let (r, _) = connect_with(&mac, &gw, &state_dir(), &through("onepassword", "Automation/Cuate/", true));
+        let err = r.unwrap_err().to_string();
+        assert!(err.contains("secrets put") && err.contains(SECRETS_PUT_NUCLEO), "{err}");
+        assert!(!mac.calls().iter().any(|c| c.iter().any(|w| w == "create" || w == "add")), "nothing was made");
+        assert!(gw.puts.borrow().is_empty());
+        assert_eq!(*gw.config.borrow(), with_vault());
+    }
+
+    #[test]
+    fn refuses_a_secret_provider_the_gateway_reads_but_cannot_write() {
+        for (provider, said) in [
+            (json!({"source": "env"}), "env provider"),
+            (json!({"source": "file", "path": "/run/secrets.json"}), "file provider"),
+            (json!({"source": "exec", "command": "/usr/local/bin/resolve"}), "manual exec provider"),
+        ] {
+            let mut config = original();
+            config["secrets"] = json!({"providers": {"vars": provider}});
+            let mac = FakeMac::running();
+            let gw = FakeGateway::with(config);
+            let (r, _) = connect_with(&mac, &gw, &state_dir(), &through("vars", "", true));
+            let err = r.unwrap_err().to_string();
+            assert!(err.contains(said), "{err}");
+            assert!(gw.puts.borrow().is_empty() && gw.secrets.borrow().is_empty());
+            assert!(!mac.calls().iter().any(|c| c.iter().any(|w| w == "create")), "no token was made");
+        }
+        let (r, _) = connect_with(
+            &FakeMac::running(),
+            &FakeGateway::with(original()),
+            &state_dir(),
+            &through("nowhere", "", true),
+        );
+        assert!(r.unwrap_err().to_string().contains("no secret provider nowhere"));
+    }
+
+    #[test]
+    fn a_failure_partway_through_a_secret_provider_revokes_the_token_and_says_what_stays() {
+        let mac = FakeMac::running();
+        let gw = FakeGateway { fail_put: Some(HOOK_KEY), ..FakeGateway::with(with_vault()) };
+        let root = state_dir();
+        let (r, out) = connect_with(&mac, &gw, &root, &through("onepassword", "Automation/Cuate/", true));
+        assert!(r.unwrap_err().to_string().contains("refused Automation/Cuate/CUATE_HOOK_KEY"));
+        assert_eq!(*gw.config.borrow(), with_vault());
+        assert!(mac.tokens.borrow().contains(&("t2".into(), "agent".into(), false)), "the token is revoked");
+        assert_eq!(*mac.hooks.borrow(), [("phone".to_string(), true)]);
+        assert!(out.contains("left Automation/Cuate/CUATE_TOKEN, Automation/Cuate/CUATE_HOOK_SECRET"), "{out}");
+        assert!(read_record(&root, "nucleo-gateway").unwrap().is_none());
+    }
+
+    #[test]
+    fn status_and_disconnect_name_what_a_secret_provider_keeps() {
+        let mac = FakeMac::running();
+        let gw = FakeGateway::with(with_vault());
+        let root = state_dir();
+        connect_with(&mac, &gw, &root, &through("onepassword", "Automation/Cuate/", true)).0.unwrap();
+        let record = read_record(&root, "nucleo-gateway").unwrap().unwrap();
+        let mut out = vec![];
+        assert!(block_on(status(&mac, &gw, &record, &mut |l| out.push(l.to_string()))).unwrap());
+        let out = out.join("\n");
+        assert!(out.contains("Automation/Cuate/CUATE_TOKEN") && out.contains("onepassword"), "{out}");
+        let (r, out) = disconnect_with(&mac, &gw, &root, true);
+        r.unwrap();
+        assert!(out.contains("Left Automation/Cuate/CUATE_TOKEN"), "{out}");
+        assert_eq!(*gw.config.borrow(), with_vault());
+        assert!(read_record(&root, "nucleo-gateway").unwrap().is_none());
     }
 
     #[test]
