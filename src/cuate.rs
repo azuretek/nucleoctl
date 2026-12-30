@@ -37,6 +37,9 @@ pub const HOOK_EVENTS: [&str; 3] = ["message.new", "message.edited", "reaction"]
 pub const SCOPE: &str = "agent";
 /// The Núcleo release whose gateway has `secrets put`, which `--secret-provider` needs.
 pub const SECRETS_PUT_NUCLEO: &str = "0.0.1-dev.190";
+/// The Núcleo release whose `secrets put` writes through a manual exec provider's own `write` command, which
+/// `--secret-provider` needs to name such a provider.
+pub const MANUAL_EXEC_WRITE_NUCLEO: &str = "0.0.1-dev.191";
 /// The secret store entries the gateway's config refers to.
 pub const TOKEN_SECRET: &str = "CUATE_TOKEN";
 pub const HOOK_SECRET: &str = "CUATE_HOOK_SECRET";
@@ -395,6 +398,8 @@ pub trait Gateway {
     async fn remove_secrets(&self, names: &[String]) -> anyhow::Result<()>;
     /// Whether the gateway can write a secret through any of its secret providers (`secrets put`).
     async fn can_put_secret(&self) -> anyhow::Result<bool>;
+    /// The Núcleo release the gateway runs, from its image's version label, when the image has one.
+    async fn release(&self) -> anyhow::Result<Option<String>>;
     /// Writes one value through the gateway's secret provider `provider` as `id`, on standard input.
     async fn put_secret(&self, provider: &str, id: &str, value: &[u8]) -> anyhow::Result<()>;
     async fn restart(&self) -> anyhow::Result<()>;
@@ -467,6 +472,15 @@ impl<R: Runtime> Gateway for DockerGateway<'_, R> {
 
     async fn can_put_secret(&self) -> anyhow::Result<bool> {
         crate::secrets::can_put(self.runtime, &self.name).await
+    }
+
+    async fn release(&self) -> anyhow::Result<Option<String>> {
+        let detail = self
+            .runtime
+            .container(&self.name)
+            .await?
+            .ok_or_else(|| anyhow!("there is no container named {}", self.name))?;
+        Ok(detail.image_labels.get(crate::update::IMAGE_VERSION).cloned())
     }
 
     async fn put_secret(&self, provider: &str, id: &str, value: &[u8]) -> anyhow::Result<()> {
@@ -574,6 +588,15 @@ impl SecretProvider {
     }
 }
 
+/// Whether the gateway's config gives `alias` a manual exec provider with its own write command
+/// (`secrets.providers.ALIAS.write.command`), which only the release [MANUAL_EXEC_WRITE_NUCLEO] names and later ones run.
+fn writes_with_own_command(config: &Value, alias: &str) -> bool {
+    let provider = config.pointer(&format!("/secrets/providers/{alias}"));
+    provider.and_then(|p| p.get("source")).and_then(Value::as_str) == Some("exec")
+        && provider.and_then(|p| p.get("pluginIntegration")).is_none()
+        && provider.and_then(|p| p.pointer("/write/command")).and_then(Value::as_str).is_some_and(|c| !c.is_empty())
+}
+
 /// Which source the gateway's config gives `choice.alias`, refusing a provider the gateway reads but cannot write.
 pub fn secret_provider(config: &Value, choice: &SecretChoice, gw: &str) -> anyhow::Result<SecretProvider> {
     let alias = choice.alias.as_str();
@@ -600,9 +623,11 @@ pub fn secret_provider(config: &Value, choice: &SecretChoice, gw: &str) -> anyho
     match source {
         "store" => {}
         "exec" if configured.and_then(|p| p.get("pluginIntegration")).is_some() => {}
+        "exec" if writes_with_own_command(config, alias) => {}
         "exec" => bail!(
-            "{alias} is a manual exec provider on {gw}: the gateway reads it with its command but cannot write it. Use \
-             a plugin provider, such as onepassword, or a store provider"
+            "{alias} is a manual exec provider on {gw} with no write command: the gateway reads it with its command but \
+             cannot write it. Declare one in secrets.providers.{alias}.write (Núcleo {MANUAL_EXEC_WRITE_NUCLEO} and \
+             later), or use a plugin provider, such as onepassword, or a store provider"
         ),
         other => bail!(
             "{alias} is an {other} provider on {gw}, which the gateway reads but cannot write. Use a plugin provider, \
@@ -985,6 +1010,20 @@ pub async fn connect<G: Gateway>(
              its secrets put, which Núcleo {SECRETS_PUT_NUCLEO} and later have. Update the gateway first, or leave out \
              --secret-provider to keep the secrets in its secret store"
         );
+    }
+    if let Some(p) = &provider
+        && writes_with_own_command(&config, &p.alias)
+    {
+        let release = gateway.release().await?;
+        if !release.as_deref().is_some_and(|r| crate::update::at_least(r, MANUAL_EXEC_WRITE_NUCLEO)) {
+            bail!(
+                "{gw}'s Núcleo ({}) cannot run the write command of a manual exec provider, so nothing was changed: \
+                 --secret-provider {} needs Núcleo {MANUAL_EXEC_WRITE_NUCLEO} or later. Update the gateway first, or use \
+                 a plugin provider, such as onepassword, or a store provider",
+                release.as_deref().unwrap_or("an unknown version"),
+                p.alias
+            );
+        }
     }
     let place = |name: &str| match &provider {
         None => name.to_string(),
@@ -1670,6 +1709,8 @@ mod tests {
         /// What `secrets put` was handed: the provider, the id and the value.
         puts: RefCell<Vec<(String, String, Vec<u8>)>>,
         can_put: bool,
+        /// The release its image's version label names.
+        release: Option<&'static str>,
         fail_put: Option<&'static str>,
         restarts: RefCell<u32>,
         patches: RefCell<Vec<Value>>,
@@ -1702,6 +1743,7 @@ mod tests {
                 fail_secret: None,
                 puts: RefCell::new(vec![]),
                 can_put: true,
+                release: None,
                 fail_put: None,
                 restarts: RefCell::new(0),
                 patches: RefCell::new(vec![]),
@@ -1747,6 +1789,9 @@ mod tests {
         }
         async fn can_put_secret(&self) -> anyhow::Result<bool> {
             Ok(self.can_put)
+        }
+        async fn release(&self) -> anyhow::Result<Option<String>> {
+            Ok(self.release.map(str::to_string))
         }
         async fn put_secret(&self, provider: &str, id: &str, value: &[u8]) -> anyhow::Result<()> {
             if self.fail_put.is_some_and(|name| id.ends_with(name)) {
@@ -2305,7 +2350,11 @@ mod tests {
         for (provider, said) in [
             (json!({"source": "env"}), "env provider"),
             (json!({"source": "file", "path": "/run/secrets.json"}), "file provider"),
-            (json!({"source": "exec", "command": "/usr/local/bin/resolve"}), "manual exec provider"),
+            (json!({"source": "exec", "command": "/usr/local/bin/resolve"}), "secrets.providers.vars.write"),
+            (
+                json!({"source": "exec", "command": "/usr/local/bin/resolve", "write": {"args": ["--write"]}}),
+                "secrets.providers.vars.write",
+            ),
         ] {
             let mut config = original();
             config["secrets"] = json!({"providers": {"vars": provider}});
@@ -2324,6 +2373,58 @@ mod tests {
             &through("nowhere", "", true),
         );
         assert!(r.unwrap_err().to_string().contains("no secret provider nowhere"));
+    }
+
+    fn with_own_writer() -> Value {
+        let mut config = original();
+        config["secrets"] = json!({"providers": {"vault": {
+            "source": "exec",
+            "command": "/opt/resolver/bin/resolve",
+            "args": ["--read"],
+            "write": {"command": "/opt/resolver/bin/resolve", "args": ["--write"]},
+        }}});
+        config
+    }
+
+    #[test]
+    fn a_manual_exec_provider_that_declares_a_write_command_is_written_through_secrets_put() {
+        let mac = FakeMac::running();
+        let gw = FakeGateway { release: Some(MANUAL_EXEC_WRITE_NUCLEO), ..FakeGateway::with(with_own_writer()) };
+        let root = state_dir();
+        connect_with(&mac, &gw, &root, &through("vault", "cuate/", true)).0.unwrap();
+        assert_eq!(
+            gw.puts.borrow().iter().map(|p| (p.0.as_str(), p.1.as_str())).collect::<Vec<_>>(),
+            [("vault", "cuate/CUATE_TOKEN"), ("vault", "cuate/CUATE_HOOK_SECRET"), ("vault", "cuate/CUATE_HOOK_KEY")]
+        );
+        assert!(gw.secrets.borrow().is_empty(), "the secret store is not touched");
+        assert_eq!(
+            gw.config.borrow()["channels"]["imessage"]["cuate"]["tokenRef"],
+            json!({"source": "exec", "provider": "vault", "id": "cuate/CUATE_TOKEN"})
+        );
+        let record = read_record(&root, "nucleo-gateway").unwrap().unwrap();
+        assert_eq!(record.provider.map(|p| (p.alias, p.source)), Some(("vault".into(), "exec".into())));
+    }
+
+    #[test]
+    fn refuses_a_manual_exec_write_on_a_gateway_older_than_the_release_that_has_it() {
+        for release in [Some(SECRETS_PUT_NUCLEO), Some("0.0.1-dev.12"), None] {
+            let mac = FakeMac::running();
+            let gw = FakeGateway { release, ..FakeGateway::with(with_own_writer()) };
+            let (r, _) = connect_with(&mac, &gw, &state_dir(), &through("vault", "", true));
+            let err = r.unwrap_err().to_string();
+            assert!(err.contains(MANUAL_EXEC_WRITE_NUCLEO) && err.contains("write command"), "{release:?}: {err}");
+            assert!(!mac.calls().iter().any(|c| c.iter().any(|w| w == "create" || w == "add")), "nothing was made");
+            assert!(gw.puts.borrow().is_empty());
+            assert_eq!(*gw.config.borrow(), with_own_writer());
+        }
+    }
+
+    #[test]
+    fn a_plugin_provider_needs_no_release_newer_than_secrets_put() {
+        let mac = FakeMac::running();
+        let gw = FakeGateway { release: Some(SECRETS_PUT_NUCLEO), ..FakeGateway::with(with_vault()) };
+        connect_with(&mac, &gw, &state_dir(), &through("onepassword", "Automation/Cuate/", true)).0.unwrap();
+        assert_eq!(gw.puts.borrow().len(), 3);
     }
 
     #[test]
