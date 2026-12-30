@@ -261,19 +261,31 @@ fn new_token() -> anyhow::Result<String> {
     Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
 }
 
-/// `nucleoctl token`: the gateway's sign-in token, read from its config in the state volume.
+/// The config file the gateway in container `name` reads, as its own CLI reports it (`config file`), so a
+/// gateway that names its config with `OPENCLAW_CONFIG_PATH` or keeps its state in a bind mount is found too.
+/// When the CLI names no absolute path, it is `openclaw.json` in the state volume mounted at a `.openclaw` directory.
+pub(crate) async fn config_path<R: Runtime>(runtime: &R, name: &str) -> anyhow::Result<String> {
+    let detail = runtime.container(name).await?.ok_or_else(|| anyhow!("there is no container named {name}"))?;
+    let out = runtime.exec(name, &cli(&["config", "file"]), &[]).await?;
+    if out.code == 0
+        && let Some(path) = out.stdout.lines().map(str::trim).rfind(|l| !l.is_empty())
+        && path.starts_with('/')
+    {
+        return Ok(path.to_string());
+    }
+    let state = detail.volumes.iter().find(|v| v.destination.ends_with("/.openclaw")).ok_or_else(|| {
+        anyhow!("{name} has no state volume mounted at a .openclaw directory, and its CLI named no config file")
+    })?;
+    Ok(format!("{}/openclaw.json", state.destination))
+}
+
+/// `nucleoctl token`: the gateway's sign-in token, read from the config the gateway reads.
 pub async fn token<R: Runtime>(runtime: &R, container: Option<&str>) -> anyhow::Result<String> {
     let name = match container {
         Some(name) => name.to_string(),
         None => status::find_the_gateway(runtime).await?,
     };
-    let detail = runtime.container(&name).await?.ok_or_else(|| anyhow!("there is no container named {name}"))?;
-    let state = detail
-        .volumes
-        .iter()
-        .find(|v| v.destination.ends_with("/.openclaw"))
-        .ok_or_else(|| anyhow!("{name} has no state volume mounted at a .openclaw directory"))?;
-    let config = runtime.read_file(&name, &format!("{}/openclaw.json", state.destination)).await?;
+    let config = runtime.read_file(&name, &config_path(runtime, &name).await?).await?;
     let config: serde_json::Value = serde_json::from_slice(&config).context("reading the gateway's config")?;
     config["gateway"]["auth"]["token"]
         .as_str()
@@ -300,6 +312,8 @@ mod tests {
         one_offs: RefCell<Vec<OneOff>>,
         created: RefCell<Option<GatewaySpec>>,
         config_file: Vec<u8>,
+        /// What the gateway's `config file` prints; nothing, as an older gateway's CLI would.
+        config_file_path: String,
     }
 
     impl Runtime for Fake {
@@ -401,7 +415,10 @@ mod tests {
             Ok(())
         }
         async fn exec(&self, _: &str, command: &[String], _: &[String]) -> anyhow::Result<RunOutput> {
-            self.calls.borrow_mut().push(format!("exec {}", command[2..5].join(" ")));
+            self.calls.borrow_mut().push(format!("exec {}", command[2..command.len().min(5)].join(" ")));
+            if command[2..] == ["config", "file"] {
+                return Ok(RunOutput { code: 0, stdout: self.config_file_path.clone(), ..Default::default() });
+            }
             Ok(RunOutput { code: self.sign_in_exit, ..Default::default() })
         }
         async fn read_file(&self, _: &str, path: &str) -> anyhow::Result<Vec<u8>> {
@@ -569,5 +586,30 @@ mod tests {
         });
         assert_eq!(block_on(token(&fake, None)).unwrap(), "abc123");
         assert!(fake.calls.borrow().contains(&"read /srv/app/.openclaw/openclaw.json".to_string()));
+    }
+
+    #[test]
+    fn token_reads_the_config_file_the_gateway_names() {
+        // A gateway that keeps its state in a bind mount of the home folder and names its config with
+        // OPENCLAW_CONFIG_PATH has no volume at a .openclaw directory; its CLI says which file it reads.
+        let fake = Fake {
+            existing: vec![Container { name: DEFAULT_NAME.into(), image: "x/nucleo-gateway:1".into() }],
+            config_file: br#"{"gateway":{"auth":{"mode":"token","token":"abc123"}}}"#.to_vec(),
+            config_file_path: "/srv/app/home/.openclaw/openclaw.container.json\n".into(),
+            ..healthy()
+        };
+        *fake.created.borrow_mut() = Some(GatewaySpec {
+            name: DEFAULT_NAME.into(),
+            image: String::new(),
+            command: vec![],
+            volume: VolumeMount { name: "home".into(), destination: "/srv/app/home".into() },
+            listen: String::new(),
+            host_port: 0,
+            container_port: 0,
+            labels: BTreeMap::new(),
+            stop_timeout_s: DEFAULT_STOP_TIMEOUT_S,
+        });
+        assert_eq!(block_on(token(&fake, None)).unwrap(), "abc123");
+        assert!(fake.calls.borrow().contains(&"read /srv/app/home/.openclaw/openclaw.container.json".to_string()));
     }
 }
