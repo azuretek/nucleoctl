@@ -414,13 +414,8 @@ pub struct DockerGateway<'a, R: Runtime> {
 
 impl<'a, R: Runtime> DockerGateway<'a, R> {
     pub async fn open(runtime: &'a R, name: &str) -> anyhow::Result<Self> {
-        let detail = runtime.container(name).await?.ok_or_else(|| anyhow!("there is no container named {name}"))?;
-        let state = detail
-            .volumes
-            .iter()
-            .find(|v| v.destination.ends_with("/.openclaw"))
-            .ok_or_else(|| anyhow!("{name} has no state volume mounted at a .openclaw directory"))?;
-        Ok(DockerGateway { runtime, name: name.into(), config_path: format!("{}/openclaw.json", state.destination) })
+        let config_path = crate::install::config_path(runtime, name).await?;
+        Ok(DockerGateway { runtime, name: name.into(), config_path })
     }
 }
 
