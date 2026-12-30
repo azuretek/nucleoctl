@@ -346,6 +346,11 @@ pub fn version_of_image(image: &str) -> Option<String> {
     (!tag.contains('/') && !tag.is_empty()).then(|| tag.to_string())
 }
 
+/// Whether `version` is `needed` or a later release; a version that does not parse is never enough.
+pub fn at_least(version: &str, needed: &str) -> bool {
+    matches!((order(version), order(needed)), (Some(v), Some(n)) if v >= n)
+}
+
 /// A version as something that orders: `x.y.z` sorts after every `x.y.z-dev.N`.
 fn order(version: &str) -> Option<(u64, u64, u64, u64)> {
     let (base, dev) = match version.split_once("-dev.") {
