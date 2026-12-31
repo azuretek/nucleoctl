@@ -2062,7 +2062,9 @@ mod tests {
     #[test]
     fn a_gateway_that_stops_being_ready_during_the_soak_is_rolled_back() {
         let engine = Engine { readiness: BTreeMap::from([(NEW.into(), Readiness::For(1))]), ..Engine::installed() };
-        let err = block_on(apply_update(&engine, &options(NEW), &mut |_| {})).unwrap_err().to_string();
+        // Long enough for two probes on any machine; the soak fails as soon as they miss, so it does not wait it out.
+        let options = UpdateOptions { soak: Duration::from_secs(2), ..options(NEW) };
+        let err = block_on(apply_update(&engine, &options, &mut |_| {})).unwrap_err().to_string();
         assert!(err.contains("was not ready during the soak") && err.contains("chat-startup"), "{err}");
         assert_eq!(engine.running("nucleo-gateway").as_deref(), Some(OLD));
         assert_eq!(state(&engine), ["db@0.0.1-dev.7"]);
