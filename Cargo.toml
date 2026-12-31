@@ -15,6 +15,7 @@ bytes = "1.12.2"
 clap = { version = "4.6.10", features = ["derive"] }
 futures-util = { version = "0.3.34", default-features = false }
 getrandom = "0.4.4"
+qrcode = { version = "0.14", default-features = false }
 ring = "0.17.14"
 serde = { version = "1.0.230", features = ["derive"] }
 serde_yaml_ng = "0.10.0"
@@ -22,6 +23,9 @@ serde_json = "1.0.157"
 tar = { version = "0.4.47", default-features = false }
 tokio = { version = "1.54.2", default-features = false, features = ["rt", "macros", "time", "io-util"] }
 ureq = { version = "3.6.0", features = ["json"] }
+
+[dev-dependencies]
+rqrr = { version = "0.9", default-features = false }
 
 [profile.release]
 lto = true
