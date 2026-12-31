@@ -68,7 +68,7 @@ pub enum Gate {
 enum Probe {
     Ready,
     /// The release answers `/readyz` with 404: it has no readiness probe, so the Docker health check decides.
-    NoProbe,
+    Absent,
     NotReady(String),
 }
 
@@ -100,7 +100,7 @@ async fn probe<R: Runtime>(runtime: &R, detail: &ContainerDetail, gate: &Gate) -
 fn judge(port: &str, status: Option<u16>, body: Option<&str>, error: Option<&str>, gate: &Gate) -> Probe {
     match status {
         Some(200) => Probe::Ready,
-        Some(404) => Probe::NoProbe,
+        Some(404) => Probe::Absent,
         Some(status) => {
             let detail: serde_json::Value = body.and_then(|b| serde_json::from_str(b).ok()).unwrap_or_default();
             let failing: Vec<String> = detail["failing"]
@@ -170,14 +170,14 @@ fn still_up(detail: &ContainerDetail) -> anyhow::Result<()> {
 /// does not hold it: a release is admitted as soon as it is ready.
 pub async fn wait_ready<R: Runtime>(runtime: &R, name: &str, deadline: Duration, gate: &Gate) -> anyhow::Result<()> {
     let start = Instant::now();
-    let mut last = String::from("it was never asked");
+    let mut last;
     loop {
         let detail = runtime.container(name).await?.ok_or_else(|| anyhow!("the container {name} disappeared"))?;
         still_up(&detail).map_err(|err| anyhow!("{err:#} while starting"))?;
         match probe(runtime, &detail, gate).await {
             Probe::Ready => return Ok(()),
-            Probe::NoProbe if matches!(detail.health.as_deref(), Some("healthy") | None) => return Ok(()),
-            Probe::NoProbe => {
+            Probe::Absent if matches!(detail.health.as_deref(), Some("healthy") | None) => return Ok(()),
+            Probe::Absent => {
                 last = "this release has no /readyz, and its Docker health check is still starting".into()
             }
             Probe::NotReady(why) => last = why,
@@ -201,7 +201,7 @@ pub async fn soak<R: Runtime>(runtime: &R, name: &str, soak: Duration, gate: &Ga
         let after = start.elapsed().as_secs();
         still_up(&detail).map_err(|err| anyhow!("{err:#} during the soak, {after} seconds after it was ready"))?;
         match probe(runtime, &detail, gate).await {
-            Probe::Ready | Probe::NoProbe => misses = 0,
+            Probe::Ready | Probe::Absent => misses = 0,
             Probe::NotReady(why) => {
                 misses += 1;
                 if misses >= SOAK_MISSES {
@@ -244,7 +244,7 @@ mod tests {
 
     #[test]
     fn a_release_without_readyz_and_a_dark_port_are_told_apart() {
-        assert_eq!(judge("1", Some(404), None, None, &Gate::Core), Probe::NoProbe);
+        assert_eq!(judge("1", Some(404), None, None, &Gate::Core), Probe::Absent);
         assert_eq!(
             judge("18789", None, None, Some("ECONNREFUSED"), &Gate::Core),
             Probe::NotReady("nothing answered /readyz on port 18789 (ECONNREFUSED)".into())

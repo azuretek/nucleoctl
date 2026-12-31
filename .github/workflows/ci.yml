@@ -166,8 +166,12 @@ jobs:
       - name: update to the newest release, then roll back, with the state put back
         run: |
           healthy_at() {
-            "$NUCLEOCTL" status --json | jq -e --arg v "$1" '.state == "running" and .health == "healthy" and .version == $v' > /dev/null \
-              || { echo "expected a healthy $1" >&2; "$NUCLEOCTL" status; exit 1; }
+            # update admits a release once /readyz is green, before Docker's first health interval may have passed, so
+            # Docker can still say starting; it must not say unhealthy, and the gateway must say it is ready.
+            "$NUCLEOCTL" status --json | jq -e --arg v "$1" '.state == "running" and .health != "unhealthy" and .version == $v' > /dev/null \
+              || { echo "expected a running $1" >&2; "$NUCLEOCTL" status; exit 1; }
+            docker exec nucleo-gateway node -e 'fetch("http://127.0.0.1:18789/readyz").then(r => process.exit(r.status === 200 ? 0 : 1), () => process.exit(1))' \
+              || { echo "expected a ready $1" >&2; exit 1; }
             docker exec nucleo-gateway node dist/index.js gateway call health --json > /dev/null
           }
           state=$("$NUCLEOCTL" status --json | jq -r '.volumes[0].destination')
@@ -193,7 +197,7 @@ jobs:
       - name: an update that never gets healthy rolls back by itself
         run: |
           if "$NUCLEOCTL" update --image busybox:1.37 --health-deadline 120 --apply; then echo "a broken update succeeded" >&2; exit 1; fi
-          "$NUCLEOCTL" status --json | jq -e --arg v "$OLDER" '.state == "running" and .health == "healthy" and .version == $v'
+          "$NUCLEOCTL" status --json | jq -e --arg v "$OLDER" '.state == "running" and .health != "unhealthy" and .version == $v'
       - name: an update that is healthy but never ready rolls back by itself, and says why
         run: |
           older_image=$(docker inspect -f '{{.Config.Image}}' nucleo-gateway)
@@ -239,7 +243,11 @@ jobs:
             docker exec socket-proxy wget -qO /dev/null http://127.0.0.1:18789/ || { echo "the proxy cannot reach the gateway" >&2; exit 1; }
             docker run --rm --network adopt_internal busybox:1.37 wget -qO /dev/null http://gateway:18789/ || { echo "the network alias does not reach the gateway" >&2; exit 1; }
           }
-          at() { "$NUCLEOCTL" status --json | jq -e --arg v "$1" '.health == "healthy" and .version == $v' > /dev/null || { echo "expected a healthy $1" >&2; exit 1; }; }
+          # Ready, and not unhealthy: Docker can still say starting right after update admits a release on /readyz.
+          at() {
+            "$NUCLEOCTL" status --json | jq -e --arg v "$1" '.health != "unhealthy" and .version == $v' > /dev/null || { echo "expected a running $1" >&2; exit 1; }
+            inside 'node -e "fetch(\"http://127.0.0.1:18789/readyz\").then(r => process.exit(r.status === 200 ? 0 : 1), () => process.exit(1))"' || { echo "expected a ready $1" >&2; exit 1; }
+          }
           reaches
           # A one-off run in the gateway's network (docker run --rm), such as a household watcher, is neither a second
           # gateway nor a sidecar: status still finds one gateway, and the plan does not recreate it.
