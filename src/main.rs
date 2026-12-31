@@ -6,6 +6,7 @@
 //! detached run is still going.
 
 mod build;
+mod connect;
 mod cuate;
 mod docker;
 mod install;
@@ -231,6 +232,17 @@ enum Command {
     Cuate {
         #[command(subcommand)]
         action: CuateAction,
+    },
+    /// Print a QR code the Núcleo app scans to pair with the gateway: its address and a code that pairs one device,
+    /// once, and expires within minutes. It never holds the gateway's token.
+    Connect {
+        /// The gateway container's name. Found by its image when there is only one.
+        #[arg(long)]
+        container: Option<String>,
+        /// The address the phone reaches the gateway at, such as https://gateway.example.ts.net. The gateway's own
+        /// published address when omitted.
+        #[arg(long)]
+        url: Option<String>,
     },
     /// Print the gateway's sign-in token.
     Token {
@@ -796,6 +808,12 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                     spec::Format::Kubernetes => spec::kubernetes(&gateway, &sidecars)?,
                 }
             );
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Connect { container, url } => {
+            let docker = docker::DockerRuntime::connect().await?;
+            let name = gateway_name(&docker, container).await?;
+            connect::run(&docker, &name, url.as_deref()).await?;
             Ok(ExitCode::SUCCESS)
         }
         Command::Token { container } => {

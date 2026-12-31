@@ -2,7 +2,7 @@
 
 A command-line tool for running [Núcleo](https://github.com/azuretek/nucleo) at home: install it, check on it, update it, roll it back, and back it up, with nothing to install but Docker and this one binary.
 
-**Status: early development.** `install`, `status`, `token`, `update`, `rollback` and `cuate` work; backup is tracked in this repo's issues.
+**Status: early development.** `install`, `status`, `connect`, `token`, `update`, `rollback` and `cuate` work; backup is tracked in this repo's issues.
 
 ## Usage
 
@@ -60,6 +60,29 @@ Options: `--listen ADDRESS` (default `127.0.0.1`), `--port PORT` (default `18789
 ### Remote access
 
 By default the Control UI listens on this machine only. To reach it from elsewhere, put it behind something that adds TLS rather than opening the port: `tailscale serve 18789` on a tailnet, or a reverse proxy such as Caddy with a certificate. Add the address you will use to the gateway's `gateway.controlUi.allowedOrigins`. `--listen 0.0.0.0` publishes it to your whole network over plain HTTP; anyone who reaches it still needs the token.
+
+### Pair the Núcleo app
+
+`nucleoctl connect` prints a QR code the Núcleo app scans to pair with the gateway, and the same code as text to paste into the app on a computer:
+
+```
+$ nucleoctl connect --url https://gateway.example.ts.net
+Scan this with the Núcleo app to pair it with wss://gateway.example.ts.net:
+
+█▀▀▀▀▀█ ▄▀ ▄▄ █▀▀▀▀▀█
+...
+
+It pairs one device, once, and expires in 10 minutes. It holds no gateway token, and the device it pairs can chat and answer approvals but not change settings.
+
+On a computer, paste this code into the Núcleo app instead:
+eyJ1cmwiOiJ3c3M6Ly9...
+```
+
+The code is the gateway's own pairing setup code: the gateway's address and a bootstrap token that pairs one device once and expires within minutes. It never holds the gateway's token, and nucleoctl never reads the token to make it. The gateway mints it through its own CLI inside the container (`gateway call device.pair.setupCode` with the `control-ui` profile), the code comes back on that command's standard output, and nucleoctl prints it to the terminal and nowhere else: it is in no command line, file or log.
+
+The device it pairs gets the gateway's bounded operator access (chat, reading, answering approvals and questions) and never `operator.admin` or `operator.pairing`, so a code cannot be used to change settings or approve other devices. Give a paired device more from the Control UI's Devices page.
+
+`--url` is the address the phone reaches the gateway at, the one you set up under Remote access. Without it the gateway uses the address it publishes (`gateway.publicOrigin`, the device-pair plugin's `publicUrl`, or Tailscale Serve), and refuses when it knows only its own loopback port; the error says to pass `--url`. A gateway from before Núcleo app pairing codes refuses the request, and nucleoctl says to update it; the app can still pair by approval from the Devices page. The Control UI's Devices page shows the same QR code under Núcleo app, so pairing needs no CLI.
 
 ### Update and roll back
 
@@ -320,6 +343,7 @@ While Docker's health check still says `starting`, which can last a whole health
 | `nucleoctl secret` | Lists, sets, imports and removes entries in the gateway's own secret store, without a restart |
 | `nucleoctl spec` | Prints the gateway and its sidecars as a Docker Compose file or Kubernetes manifests, with no value |
 | `nucleoctl cuate` | Installs or adopts a Cuate server on a Mac and connects the gateway's iMessage channel to it, over ssh with Cuate's own commands |
+| `nucleoctl connect` | Prints a QR code the Núcleo app scans to pair: the gateway's address and a short-lived, single-use pairing code, never the token |
 | `nucleoctl token` | Prints the gateway's sign-in token |
 | `nucleoctl self-update` | Moves nucleoctl itself to the newest release, or the one `--version` names, checked against the release's `SHA256SUMS` |
 | `nucleoctl update` | Moves to a new release, keeping the old one, and rolls back on its own if the new one is not ready |
