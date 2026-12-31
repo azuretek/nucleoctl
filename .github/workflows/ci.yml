@@ -194,6 +194,22 @@ jobs:
         run: |
           if "$NUCLEOCTL" update --image busybox:1.37 --health-deadline 120 --apply; then echo "a broken update succeeded" >&2; exit 1; fi
           "$NUCLEOCTL" status --json | jq -e --arg v "$OLDER" '.state == "running" and .health == "healthy" and .version == $v'
+      - name: an update that is healthy but never ready rolls back by itself, and says why
+        working-directory: ci/never-ready
+        run: |
+          older_image=$(docker inspect -f '{{.Config.Image}}' nucleo-gateway)
+          docker build -q --build-arg BASE="${older_image%:*}:$NEWEST" -t nucleo-gateway:never-ready . > /dev/null
+          set +e; "$NUCLEOCTL" update --image nucleo-gateway:never-ready --health-deadline 90 --apply 2>&1 | tee update.log; code=${PIPESTATUS[0]}; set -e
+          [ "$code" -eq 1 ] || { echo "expected exit 1 from an update that never gets ready, got $code" >&2; exit 1; }
+          grep -q 'the update failed and was rolled back' update.log || { echo "the update did not roll back" >&2; exit 1; }
+          grep -q 'was not ready by the deadline of 90 seconds: /readyz on port [0-9]* answered 503: never-ready' update.log \
+            || { echo "the error does not name the check that failed" >&2; exit 1; }
+          grep -q "the new gateway's last log lines:" update.log || { echo "the error does not show the new gateway's log" >&2; exit 1; }
+          [ "$(docker inspect -f '{{.Config.Image}}' nucleo-gateway)" = "$older_image" ] || { echo "the previous image is not running" >&2; exit 1; }
+          "$NUCLEOCTL" status --json | jq -e --arg v "$OLDER" '.state == "running" and .version == $v' > /dev/null
+          docker exec nucleo-gateway node -e 'fetch("http://127.0.0.1:18789/readyz").then(r => process.exit(r.status === 200 ? 0 : 1), () => process.exit(1))' \
+            || { echo "the previous gateway is not ready after the rollback" >&2; exit 1; }
+          test -z "$(docker ps -aq --filter name=nucleo-gateway-previous)" || { echo "the rollback left the kept container" >&2; exit 1; }
       - name: adopt a gateway Docker Compose made, update it to a local build, and roll back
         working-directory: ci/adopt
         env:
