@@ -661,7 +661,10 @@ pub async fn apply_update<R: Runtime>(
         && !failing.is_empty()
     {
         let failing: Vec<&str> = failing.iter().map(String::as_str).collect();
-        say(&format!("{name} reports {} failing before the update, so the new one is not held on it", failing.join(", ")));
+        say(&format!(
+            "{name} reports {} failing before the update, so the new one is not held on it",
+            failing.join(", ")
+        ));
     }
     // From here the gateway is down, so a failure goes back to the old container.
     match swap(runtime, &prepared, options, &gate, say).await {
@@ -2085,14 +2088,20 @@ mod tests {
 
     #[test]
     fn a_channel_already_down_does_not_hold_the_update_and_one_the_release_breaks_does() {
-        let down = BTreeMap::from([(OLD.into(), Readiness::ChannelDown("discord")), (NEW.into(), Readiness::ChannelDown("discord"))]);
+        let down = BTreeMap::from([
+            (OLD.into(), Readiness::ChannelDown("discord")),
+            (NEW.into(), Readiness::ChannelDown("discord")),
+        ]);
         let engine = Engine { readiness: down, ..Engine::installed() };
         let mut said = vec![];
         block_on(apply_update(&engine, &options(NEW), &mut |l| said.push(l.to_string()))).unwrap();
         assert_eq!(engine.running("nucleo-gateway").as_deref(), Some(NEW));
         assert!(said.iter().any(|l| l.contains("reports discord failing before the update")), "{said:?}");
 
-        let engine = Engine { readiness: BTreeMap::from([(NEW.into(), Readiness::ChannelDown("telegram"))]), ..Engine::installed() };
+        let engine = Engine {
+            readiness: BTreeMap::from([(NEW.into(), Readiness::ChannelDown("telegram"))]),
+            ..Engine::installed()
+        };
         let options = UpdateOptions { health_deadline: Duration::from_millis(100), ..options(NEW) };
         let err = block_on(apply_update(&engine, &options, &mut |_| {})).unwrap_err().to_string();
         assert!(err.contains("was not ready by the deadline") && err.contains("telegram"), "{err}");

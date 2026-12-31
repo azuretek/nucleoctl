@@ -195,10 +195,9 @@ jobs:
           if "$NUCLEOCTL" update --image busybox:1.37 --health-deadline 120 --apply; then echo "a broken update succeeded" >&2; exit 1; fi
           "$NUCLEOCTL" status --json | jq -e --arg v "$OLDER" '.state == "running" and .health == "healthy" and .version == $v'
       - name: an update that is healthy but never ready rolls back by itself, and says why
-        working-directory: ci/never-ready
         run: |
           older_image=$(docker inspect -f '{{.Config.Image}}' nucleo-gateway)
-          docker build -q --build-arg BASE="${older_image%:*}:$NEWEST" -t nucleo-gateway:never-ready . > /dev/null
+          docker build -q --build-arg BASE="${older_image%:*}:$NEWEST" -t nucleo-gateway:never-ready ci/never-ready > /dev/null
           set +e; "$NUCLEOCTL" update --image nucleo-gateway:never-ready --health-deadline 90 --apply 2>&1 | tee update.log; code=${PIPESTATUS[0]}; set -e
           [ "$code" -eq 1 ] || { echo "expected exit 1 from an update that never gets ready, got $code" >&2; exit 1; }
           grep -q 'the update failed and was rolled back' update.log || { echo "the update did not roll back" >&2; exit 1; }

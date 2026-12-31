@@ -177,7 +177,9 @@ pub async fn wait_ready<R: Runtime>(runtime: &R, name: &str, deadline: Duration,
         match probe(runtime, &detail, gate).await {
             Probe::Ready => return Ok(()),
             Probe::NoProbe if matches!(detail.health.as_deref(), Some("healthy") | None) => return Ok(()),
-            Probe::NoProbe => last = "this release has no /readyz, and its Docker health check is still starting".into(),
+            Probe::NoProbe => {
+                last = "this release has no /readyz, and its Docker health check is still starting".into()
+            }
             Probe::NotReady(why) => last = why,
         }
         if start.elapsed() >= deadline {
