@@ -9,6 +9,7 @@ mod build;
 mod cuate;
 mod docker;
 mod install;
+mod ready;
 mod release;
 mod runs;
 mod runtime;
@@ -112,9 +113,13 @@ enum Command {
         /// The gateway container's name. Found by its image when there is only one.
         #[arg(long)]
         container: Option<String>,
-        /// How long the new version has to become healthy, in seconds.
+        /// How long the new version has to report ready on /readyz, in seconds.
         #[arg(long, default_value_t = update::DEFAULT_HEALTH_DEADLINE_SECS)]
         health_deadline: u64,
+        /// How long the new version must stay ready after it first is, in seconds, before the update succeeds; 0
+        /// skips it. Falling out of ready during it rolls back as a missed deadline does.
+        #[arg(long, value_name = "SECONDS", default_value_t = ready::DEFAULT_SOAK_SECS)]
+        soak: u64,
         /// Leave a failed update in place for inspection instead of rolling back by itself.
         #[arg(long)]
         no_rollback: bool,
@@ -165,7 +170,7 @@ enum Command {
         /// The gateway container's name. Found by its image when there is only one.
         #[arg(long)]
         container: Option<String>,
-        /// How long the old version has to become healthy, in seconds.
+        /// How long the old version has to report ready on /readyz, in seconds.
         #[arg(long, default_value_t = update::DEFAULT_HEALTH_DEADLINE_SECS)]
         health_deadline: u64,
         /// Make the rollback, rather than only printing the plan.
@@ -240,9 +245,12 @@ struct Roll {
     /// The gateway container's name. Found by its image when there is only one.
     #[arg(long)]
     container: Option<String>,
-    /// How long the recreated gateway has to become healthy, in seconds.
+    /// How long the recreated gateway has to report ready on /readyz, in seconds.
     #[arg(long, default_value_t = update::DEFAULT_HEALTH_DEADLINE_SECS)]
     health_deadline: u64,
+    /// How long the recreated gateway must stay ready, as update --soak does.
+    #[arg(long, value_name = "SECONDS", default_value_t = ready::DEFAULT_SOAK_SECS)]
+    soak: u64,
     /// Leave a failed change in place for inspection instead of rolling back by itself.
     #[arg(long)]
     no_rollback: bool,
@@ -606,6 +614,7 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             build_args,
             container,
             health_deadline,
+            soak,
             no_rollback,
             allow_downgrade,
             adopt,
@@ -701,6 +710,7 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                 container,
                 image,
                 health_deadline: std::time::Duration::from_secs(health_deadline),
+                soak: std::time::Duration::from_secs(soak),
                 auto_rollback: !no_rollback,
                 allow_downgrade,
                 adopt,
@@ -882,6 +892,7 @@ async fn env_command(action: EnvAction) -> anyhow::Result<ExitCode> {
         container: Some(container.clone()),
         image,
         health_deadline: std::time::Duration::from_secs(roll.health_deadline),
+        soak: std::time::Duration::from_secs(roll.soak),
         auto_rollback: !roll.no_rollback,
         allow_downgrade: false,
         adopt: roll.adopt,

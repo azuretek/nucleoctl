@@ -14,6 +14,7 @@ use std::time::Duration;
 use anyhow::{Context, anyhow, bail};
 
 use crate::install::{LABEL_MANAGED, cli, labels, wait_healthy};
+use crate::ready::{self, Gate};
 use crate::runtime::{ContainerDetail, OneOff, Recreate, Runtime, VolumeMount};
 use crate::status;
 
@@ -33,6 +34,8 @@ pub const IMAGE_VERSION: &str = "org.opencontainers.image.version";
 const SIDECAR_STEADY: Duration = if cfg!(test) { Duration::ZERO } else { Duration::from_secs(5) };
 /// How many of a failed sidecar's last log lines an error shows.
 const SIDECAR_LOG_LINES: usize = 20;
+/// How many of a failed gateway's last log lines a rolled-back update reports.
+const GATEWAY_LOG_LINES: usize = 30;
 /// What a model probe asks; a model that answers at all passes.
 const PROBE_PROMPT: &str = "Reply with exactly: pong";
 /// How long a model probe waits for its answer.
@@ -45,6 +48,8 @@ pub struct UpdateOptions {
     pub container: Option<String>,
     pub image: String,
     pub health_deadline: Duration,
+    /// How long the new gateway must stay ready after it first is, before the update calls it done.
+    pub soak: Duration,
     pub auto_rollback: bool,
     pub allow_downgrade: bool,
     /// Take over a gateway nucleoctl did not make.
@@ -405,9 +410,11 @@ async fn sharing<R: Runtime>(runtime: &R, name: &str) -> anyhow::Result<Vec<Stri
 /// an older one unless asked.
 pub async fn prepare<R: Runtime>(runtime: &R, options: &UpdateOptions) -> anyhow::Result<Prepared> {
     let detail = managed(runtime, options.container.as_deref(), options.adopt).await?;
-    let healthy = detail.state == "running" && matches!(detail.health.as_deref(), None | Some("healthy"));
-    if !healthy {
-        let health = detail.health.as_deref().map(|h| format!(", {h}")).unwrap_or_default();
+    if !ready::is_up(runtime, &detail).await {
+        let mut health = detail.health.as_deref().map(|h| format!(", {h}")).unwrap_or_default();
+        if detail.state == "running" && detail.health.as_deref() == Some("starting") {
+            health.push_str(", not ready on /readyz");
+        }
         bail!(
             "{} is not running and healthy ({}{health}); see nucleoctl status, and nucleoctl rollback if an update \
              did not finish",
@@ -567,8 +574,13 @@ pub fn plan_update(prepared: &Prepared, options: &UpdateOptions) -> Vec<String> 
     }
     steps.push(create);
     steps.push(format!(
-        "Start it, wait up to {} minutes for its health check, then check its version and that it answers",
-        options.health_deadline.as_secs().div_ceil(60)
+        "Start it, wait up to {} minutes for it to report ready on /readyz (a channel already failing on the old one \
+         does not hold it), then check its version and that it answers{}",
+        options.health_deadline.as_secs().div_ceil(60),
+        match options.soak.as_secs() {
+            0 => String::new(),
+            soak => format!(", and that it stays ready for {soak} seconds"),
+        }
     ));
     if let Some(spec) = &prepared.spec {
         for sidecar in &spec.sidecars {
@@ -645,10 +657,22 @@ pub async fn apply_update<R: Runtime>(
             runtime.pull(&sidecar.service.image, &mut |line| say(&format!("  {line}"))).await?;
         }
     }
+    // Channels failing on the old gateway are not held against the new one, so they are read while it still runs.
+    let gate = ready::baseline(runtime, &name).await;
+    if let Gate::Channels(failing) = &gate
+        && !failing.is_empty()
+    {
+        let failing: Vec<&str> = failing.iter().map(String::as_str).collect();
+        say(&format!(
+            "{name} reports {} failing before the update, so the new one is not held on it",
+            failing.join(", ")
+        ));
+    }
     // From here the gateway is down, so a failure goes back to the old container.
-    match swap(runtime, &prepared, options, say).await {
+    match swap(runtime, &prepared, options, &gate, say).await {
         Ok(()) => Ok(Updated { from: prepared.current, to: prepared.target }),
         Err(err) if options.auto_rollback => {
+            let err = with_logs(runtime, &name, err).await;
             say(&format!("The update failed: {err:#}"));
             say("Rolling back");
             restore(runtime, &name, prepared.state.as_ref(), options.health_deadline, say)
@@ -663,10 +687,25 @@ pub async fn apply_update<R: Runtime>(
     }
 }
 
+/// The failed new gateway's last log lines added to `err`, read before a rollback removes it. Nothing is added when
+/// the update failed before the new container was made, because `name` is then still the old one.
+async fn with_logs<R: Runtime>(runtime: &R, name: &str, err: anyhow::Error) -> anyhow::Error {
+    let made = matches!(runtime.container(&previous(name)).await, Ok(Some(_)))
+        && matches!(runtime.container(name).await, Ok(Some(_)));
+    if !made {
+        return err;
+    }
+    match runtime.logs_tail(name, GATEWAY_LOG_LINES).await.unwrap_or_default().trim() {
+        "" => err,
+        logs => anyhow!("{err:#}; the new gateway's last log lines:\n{logs}"),
+    }
+}
+
 async fn swap<R: Runtime>(
     runtime: &R,
     prepared: &Prepared,
     options: &UpdateOptions,
+    gate: &Gate,
     say: &mut dyn FnMut(&str),
 ) -> anyhow::Result<()> {
     let name = &prepared.detail.name;
@@ -721,14 +760,18 @@ async fn swap<R: Runtime>(
     };
     runtime.recreate(&previous(name), name, &change).await?;
     runtime.start(name).await?;
-    say("Waiting for the health check");
-    wait_healthy(runtime, name, options.health_deadline).await?;
+    say(&format!("Waiting for {name} to be ready"));
+    ready::wait_ready(runtime, name, options.health_deadline, gate).await?;
     let running = runtime.container(name).await?.ok_or_else(|| anyhow!("{name} disappeared"))?;
     let version = running.image_labels.get(IMAGE_VERSION);
     if prepared.target.is_some() && version != prepared.target.as_ref() {
-        bail!("{name} is healthy but reports version {}", version.map(String::as_str).unwrap_or("none"));
+        bail!("{name} is ready but reports version {}", version.map(String::as_str).unwrap_or("none"));
     }
     answers(runtime, name).await?;
+    if !options.soak.is_zero() {
+        say(&format!("Checking that {name} stays ready for {} seconds", options.soak.as_secs()));
+        ready::soak(runtime, name, options.soak, gate).await?;
+    }
     match &prepared.spec {
         Some(spec) => rejoin_spec(runtime, spec, name, options.health_deadline, say).await,
         None => rejoin(runtime, &prepared.sharing, name, options.health_deadline, say).await,
@@ -832,7 +875,7 @@ pub async fn probe_model<R: Runtime>(runtime: &R, name: &str, model: Option<&str
 async fn answers<R: Runtime>(runtime: &R, name: &str) -> anyhow::Result<()> {
     let call = runtime.exec(name, &cli(&["gateway", "call", "health", "--json"]), &[]).await?;
     if call.code != 0 {
-        bail!("{name} is healthy but did not answer a request (exit {}): {}", call.code, call.stdout.trim());
+        bail!("{name} is ready but did not answer a request (exit {}): {}", call.code, call.stdout.trim());
     }
     Ok(())
 }
@@ -959,7 +1002,7 @@ pub fn plan_rollback(plan: &RollbackPlan) -> Vec<String> {
             None => "Leave the state as it is: it is not in a Docker volume, so the update kept no copy of it".into(),
         },
         format!("Rename {} back to {} ({version}) and start it", plan.previous.name, plan.name),
-        "Wait for its health check, then check that it answers".into(),
+        "Wait for it to report ready on /readyz, then check that it answers".into(),
     ];
     if !plan.sharing.is_empty() {
         let (verb, joins) = if plan.sharing.len() == 1 { ("runs", "it joins") } else { ("run", "they join") };
@@ -1001,7 +1044,7 @@ async fn restore<R: Runtime>(
         if runtime.container(name).await?.is_some_and(|c| c.state != "running") {
             runtime.start(name).await?;
         }
-        wait_healthy(runtime, name, deadline).await?;
+        ready::wait_ready(runtime, name, deadline, &Gate::Core).await?;
         answers(runtime, name).await?;
         return rejoin(runtime, &sharing, name, deadline, say).await;
     };
@@ -1090,7 +1133,7 @@ async fn start_kept<R: Runtime>(
     say(&format!("Renaming {kept} back to {name} and starting it"));
     runtime.rename(&kept, name).await?;
     runtime.start(name).await?;
-    wait_healthy(runtime, name, deadline).await?;
+    ready::wait_ready(runtime, name, deadline, &Gate::Core).await?;
     answers(runtime, name).await?;
     rejoin(runtime, sharing, name, deadline, say).await
 }
@@ -1157,6 +1200,23 @@ mod tests {
         fail_build: bool,
         /// Sidecars exit straight after starting when the gateway they join runs anything but OLD.
         sidecar_fails_with_new: bool,
+        /// How a gateway running each image answers /readyz; ready when it is not named.
+        readiness: BTreeMap<String, Readiness>,
+        /// The Docker health status a running image reports instead of healthy.
+        health: BTreeMap<String, String>,
+        /// How many times /readyz was asked of a gateway running each image.
+        probes: RefCell<BTreeMap<String, usize>>,
+    }
+
+    /// How a test gateway answers /readyz.
+    #[derive(Clone, Copy)]
+    enum Readiness {
+        /// Listens and stays alive, and never finishes starting.
+        Never,
+        /// Ready for the first `n` probes, then not, as a release that falls over just after it came up.
+        For(usize),
+        /// Its core is ready and this channel is failing.
+        ChannelDown(&'static str),
     }
 
     fn managed_labels() -> BTreeMap<String, String> {
@@ -1225,7 +1285,11 @@ mod tests {
                 image: c.image.clone(),
                 state: if c.running { "running" } else { "exited" }.into(),
                 started_at: c.running.then(|| STARTED.into()),
-                health: c.running.then(|| if c.image == BROKEN { "unhealthy" } else { "healthy" }.into()),
+                health: c.running.then(|| match self.health.get(&c.image) {
+                    _ if c.image == BROKEN => "unhealthy".into(),
+                    Some(health) => health.clone(),
+                    None => "healthy".into(),
+                }),
                 image_labels: BTreeMap::from([(IMAGE_VERSION.into(), version_of(&c.image))]),
                 volumes: if c.state_in_volume {
                     vec![VolumeMount { name: "nucleo-state".into(), destination: HOME.into() }]
@@ -1267,7 +1331,12 @@ mod tests {
             self.log(format!("tag {image} {reference}"))
         }
         async fn logs_tail(&self, name: &str, _: usize) -> anyhow::Result<String> {
-            Ok(if name == "socket-proxy" { "proxy: cannot reach the engine\n".into() } else { String::new() })
+            let image = self.containers.borrow().get(name).map(|c| c.image.clone()).unwrap_or_default();
+            Ok(match name {
+                "socket-proxy" => "proxy: cannot reach the engine\n".into(),
+                _ if self.readiness.contains_key(&image) => "gateway: chat startup is still waiting\n".into(),
+                _ => String::new(),
+            })
         }
         async fn volume_exists(&self, name: &str) -> anyhow::Result<bool> {
             Ok(self.volumes.borrow().contains_key(name))
@@ -1341,8 +1410,30 @@ mod tests {
             self.containers.borrow_mut().remove(name);
             self.log(format!("remove {name}"))
         }
-        async fn exec(&self, _: &str, command: &[String], _: &[String]) -> anyhow::Result<RunOutput> {
+        async fn exec(&self, name: &str, command: &[String], _: &[String]) -> anyhow::Result<RunOutput> {
             assert!(!command.contains(&"--token".to_string()), "the gateway signs in with its own config");
+            if command[..2] == ["node", "-e"] && command[2].contains("/readyz") {
+                assert_eq!(command[3], "18789", "the port the container publishes is the fallback");
+                let image = self.containers.borrow()[name].image.clone();
+                let asked = {
+                    let mut probes = self.probes.borrow_mut();
+                    let n = probes.entry(image.clone()).or_default();
+                    *n += 1;
+                    *n
+                };
+                let not_ready = r#"{"ready":false,"coreReady":false,"failing":["chat-startup"]}"#;
+                let (status, body) = match self.readiness.get(&image) {
+                    None => (200, r#"{"ready":true}"#.to_string()),
+                    Some(Readiness::Never) => (503, not_ready.to_string()),
+                    Some(Readiness::For(n)) if asked <= *n => (200, r#"{"ready":true}"#.to_string()),
+                    Some(Readiness::For(_)) => (503, not_ready.to_string()),
+                    Some(Readiness::ChannelDown(channel)) => {
+                        (503, format!(r#"{{"ready":false,"coreReady":true,"failing":["{channel}"]}}"#))
+                    }
+                };
+                let answer = serde_json::json!({ "port": 18789, "status": status, "body": body });
+                return Ok(RunOutput { stdout: answer.to_string(), ..Default::default() });
+            }
             if command.len() > 4 && command[2..5] == ["secrets", "store", "list"] {
                 let entries: Vec<String> = self
                     .store
@@ -1499,6 +1590,7 @@ mod tests {
             container: None,
             image: image.into(),
             health_deadline: Duration::from_secs(5),
+            soak: Duration::from_millis(30),
             auto_rollback: true,
             allow_downgrade: false,
             adopt: false,
@@ -1954,6 +2046,86 @@ mod tests {
         assert_eq!(engine.running("nucleo-gateway").as_deref(), Some(OLD));
         assert_eq!(state(&engine), ["db@0.0.1-dev.7"]);
         assert_eq!(engine.containers.borrow().len(), 1);
+    }
+
+    #[test]
+    fn a_gateway_that_is_healthy_but_never_ready_is_rolled_back_at_the_deadline_with_the_check_and_its_logs() {
+        let engine = Engine { readiness: BTreeMap::from([(NEW.into(), Readiness::Never)]), ..Engine::installed() };
+        let options = UpdateOptions { health_deadline: Duration::from_millis(100), ..options(NEW) };
+        let err = block_on(apply_update(&engine, &options, &mut |_| {})).unwrap_err().to_string();
+        assert!(err.starts_with("the update failed and was rolled back"), "{err}");
+        assert!(err.contains("was not ready by the deadline") && err.contains("chat-startup"), "{err}");
+        assert!(err.contains("last log lines:\ngateway: chat startup is still waiting"), "{err}");
+        assert_eq!(engine.running("nucleo-gateway").as_deref(), Some(OLD));
+        assert_eq!(state(&engine), ["db@0.0.1-dev.7"]);
+        assert_eq!(engine.containers.borrow().len(), 1);
+    }
+
+    #[test]
+    fn a_gateway_that_stops_being_ready_during_the_soak_is_rolled_back() {
+        let engine = Engine { readiness: BTreeMap::from([(NEW.into(), Readiness::For(1))]), ..Engine::installed() };
+        // Long enough for two probes on any machine; the soak fails as soon as they miss, so it does not wait it out.
+        let options = UpdateOptions { soak: Duration::from_secs(2), ..options(NEW) };
+        let err = block_on(apply_update(&engine, &options, &mut |_| {})).unwrap_err().to_string();
+        assert!(err.contains("was not ready during the soak") && err.contains("chat-startup"), "{err}");
+        assert_eq!(engine.running("nucleo-gateway").as_deref(), Some(OLD));
+        assert_eq!(state(&engine), ["db@0.0.1-dev.7"]);
+    }
+
+    #[test]
+    fn an_update_starts_from_a_gateway_docker_still_calls_starting_once_it_says_it_is_ready() {
+        let engine = Engine { health: BTreeMap::from([(OLD.into(), "starting".into())]), ..Engine::installed() };
+        block_on(apply_update(&engine, &options(NEW), &mut |_| {})).unwrap();
+        assert_eq!(engine.running("nucleo-gateway").as_deref(), Some(NEW));
+
+        let engine = Engine {
+            health: BTreeMap::from([(OLD.into(), "starting".into())]),
+            readiness: BTreeMap::from([(OLD.into(), Readiness::Never)]),
+            ..Engine::installed()
+        };
+        let err = block_on(prepare(&engine, &options(NEW))).err().unwrap().to_string();
+        assert!(err.contains("is not running and healthy (running, starting, not ready on /readyz)"), "{err}");
+        assert_eq!(engine.running("nucleo-gateway").as_deref(), Some(OLD));
+    }
+
+    #[test]
+    fn with_no_soak_a_gateway_is_done_once_it_is_ready() {
+        let engine = Engine { readiness: BTreeMap::from([(NEW.into(), Readiness::For(1))]), ..Engine::installed() };
+        let options = UpdateOptions { soak: Duration::ZERO, ..options(NEW) };
+        block_on(apply_update(&engine, &options, &mut |_| {})).unwrap();
+        assert_eq!(engine.running("nucleo-gateway").as_deref(), Some(NEW));
+        assert_eq!(engine.probes.borrow()[NEW], 1, "nothing asks again once it is ready");
+    }
+
+    #[test]
+    fn a_gateway_ready_before_docker_calls_it_healthy_is_admitted_without_waiting_for_docker() {
+        let engine = Engine { health: BTreeMap::from([(NEW.into(), "starting".into())]), ..Engine::installed() };
+        let mut said = vec![];
+        block_on(apply_update(&engine, &options(NEW), &mut |l| said.push(l.to_string()))).unwrap();
+        assert_eq!(engine.running("nucleo-gateway").as_deref(), Some(NEW));
+        assert!(said.iter().any(|l| l.starts_with("Checking that nucleo-gateway stays ready")), "{said:?}");
+    }
+
+    #[test]
+    fn a_channel_already_down_does_not_hold_the_update_and_one_the_release_breaks_does() {
+        let down = BTreeMap::from([
+            (OLD.into(), Readiness::ChannelDown("discord")),
+            (NEW.into(), Readiness::ChannelDown("discord")),
+        ]);
+        let engine = Engine { readiness: down, ..Engine::installed() };
+        let mut said = vec![];
+        block_on(apply_update(&engine, &options(NEW), &mut |l| said.push(l.to_string()))).unwrap();
+        assert_eq!(engine.running("nucleo-gateway").as_deref(), Some(NEW));
+        assert!(said.iter().any(|l| l.contains("reports discord failing before the update")), "{said:?}");
+
+        let engine = Engine {
+            readiness: BTreeMap::from([(NEW.into(), Readiness::ChannelDown("telegram"))]),
+            ..Engine::installed()
+        };
+        let options = UpdateOptions { health_deadline: Duration::from_millis(100), ..options(NEW) };
+        let err = block_on(apply_update(&engine, &options, &mut |_| {})).unwrap_err().to_string();
+        assert!(err.contains("was not ready by the deadline") && err.contains("telegram"), "{err}");
+        assert_eq!(engine.running("nucleo-gateway").as_deref(), Some(OLD));
     }
 
     #[test]

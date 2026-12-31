@@ -18,6 +18,9 @@ pub struct Status {
     pub container: String,
     pub state: String,
     pub health: Option<String>,
+    /// Whether the gateway answers `/readyz` as ready. It is asked only while Docker's health check is still
+    /// starting, which can last a whole health interval after an update admitted the gateway on `/readyz`.
+    pub ready: Option<bool>,
     pub started_at: Option<String>,
     pub image: String,
     pub digest: Option<String>,
@@ -41,9 +44,15 @@ pub struct VolumeStatus {
 }
 
 impl Status {
-    /// Running, and either healthy or without a health check to say otherwise.
+    /// Running, and either healthy, without a health check to say otherwise, or still starting by Docker's health
+    /// check while the gateway itself says it is ready.
     pub fn is_healthy(&self) -> bool {
-        self.state == "running" && self.health.as_deref().is_none_or(|h| h == "healthy")
+        self.state == "running"
+            && match self.health.as_deref() {
+                None | Some("healthy") => true,
+                Some("starting") => self.ready == Some(true),
+                Some(_) => false,
+            }
     }
 }
 
@@ -67,6 +76,11 @@ async fn status_within<R: Runtime>(
     };
     let detail = runtime.container(&name).await?.ok_or_else(|| anyhow!("there is no container named {name}"))?;
     let mut warnings = Vec::new();
+    let ready = if detail.state == "running" && detail.health.as_deref() == Some("starting") {
+        Some(crate::ready::core_ready(runtime, &detail).await)
+    } else {
+        None
+    };
     // A gateway with no named volume has no sizes to show, so Docker is not asked to measure anything.
     let measure =
         async { if detail.volumes.is_empty() { Ok(Default::default()) } else { runtime.volume_sizes().await } };
@@ -84,7 +98,7 @@ async fn status_within<R: Runtime>(
             Default::default()
         }
     };
-    Ok(build(detail, |volume| sizes.get(volume).copied().filter(|size| *size >= 0), warnings))
+    Ok(build(detail, ready, |volume| sizes.get(volume).copied().filter(|size| *size >= 0), warnings))
 }
 
 pub async fn find_the_gateway<R: Runtime>(runtime: &R) -> anyhow::Result<String> {
@@ -108,7 +122,12 @@ pub async fn find_the_gateway<R: Runtime>(runtime: &R) -> anyhow::Result<String>
     }
 }
 
-fn build(detail: ContainerDetail, size_of: impl Fn(&str) -> Option<i64>, mut warnings: Vec<String>) -> Status {
+fn build(
+    detail: ContainerDetail,
+    ready: Option<bool>,
+    size_of: impl Fn(&str) -> Option<i64>,
+    mut warnings: Vec<String>,
+) -> Status {
     let label = |key: &str| detail.image_labels.get(key).cloned();
     let version = label(LABEL_VERSION);
     if version.is_none() {
@@ -132,6 +151,7 @@ fn build(detail: ContainerDetail, size_of: impl Fn(&str) -> Option<i64>, mut war
         container: detail.name,
         // Docker keeps the last health verdict after a container stops; it says nothing about a stopped one.
         health: detail.health.filter(|_| detail.state == "running"),
+        ready,
         state: detail.state,
         started_at: detail.started_at,
         image: detail.image,
@@ -150,6 +170,11 @@ pub fn render(status: &Status) -> String {
     let mut state = status.state.clone();
     if let Some(health) = &status.health {
         state = format!("{state}, {health}");
+    }
+    match status.ready {
+        Some(true) => state.push_str(", ready on /readyz"),
+        Some(false) => state.push_str(", not ready on /readyz"),
+        None => {}
     }
     if let Some(started) = &status.started_at {
         state = format!("{state} (started {started})");
@@ -300,7 +325,12 @@ mod tests {
         async fn remove_container(&self, _: &str) -> anyhow::Result<()> {
             unreachable!()
         }
-        async fn exec(&self, _: &str, _: &[String], _: &[String]) -> anyhow::Result<RunOutput> {
+        async fn exec(&self, name: &str, command: &[String], _: &[String]) -> anyhow::Result<RunOutput> {
+            if command.get(2).is_some_and(|script| script.contains("/readyz")) {
+                let status = if name == "still-starting" { 503 } else { 200 };
+                let answer = serde_json::json!({ "port": 18789, "status": status, "body": "{}" });
+                return Ok(RunOutput { stdout: answer.to_string(), ..Default::default() });
+            }
             unreachable!()
         }
         async fn read_file(&self, _: &str, _: &str) -> anyhow::Result<Vec<u8>> {
@@ -410,6 +440,23 @@ mod tests {
     }
 
     #[test]
+    fn a_gateway_docker_still_calls_starting_is_up_once_it_says_it_is_ready() {
+        for (name, up) in [("home", true), ("still-starting", false)] {
+            let (c, mut d) = gateway(name);
+            d.health = Some("starting".into());
+            let fake = Fake { gateways: vec![c], details: vec![d], sizes: Some(Default::default()), slow: None };
+            let s = block_on(status(&fake, None)).unwrap();
+            assert_eq!((s.ready, s.is_healthy()), (Some(up), up), "{name}");
+            let shown =
+                if up { "running, starting, ready on /readyz" } else { "running, starting, not ready on /readyz" };
+            assert!(render(&s).contains(shown), "{}", render(&s));
+        }
+        let (c, d) = gateway("home");
+        let fake = Fake { gateways: vec![c], details: vec![d], sizes: Some(Default::default()), slow: None };
+        assert_eq!(block_on(status(&fake, None)).unwrap().ready, None, "a healthy gateway is not asked");
+    }
+
+    #[test]
     fn what_cannot_be_read_becomes_a_warning_not_a_blank() {
         let (c, mut d) = gateway("home");
         d.image_labels.clear();
@@ -454,9 +501,19 @@ mod tests {
         let (c, d) = gateway("home");
         let fake = Fake { gateways: vec![c], details: vec![d], sizes: Some(Default::default()), slow: None };
         let value = serde_json::to_value(block_on(status(&fake, None)).unwrap()).unwrap();
-        for key in
-            ["container", "state", "health", "image", "digest", "version", "pin", "revision", "volumes", "warnings"]
-        {
+        for key in [
+            "container",
+            "state",
+            "health",
+            "ready",
+            "image",
+            "digest",
+            "version",
+            "pin",
+            "revision",
+            "volumes",
+            "warnings",
+        ] {
             assert!(value.get(key).is_some(), "missing {key}");
         }
     }

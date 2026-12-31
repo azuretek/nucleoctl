@@ -67,11 +67,11 @@ By default the Control UI listens on this machine only. To reach it from elsewhe
 $ nucleoctl update
 nucleoctl update will:
   1. Pull ghcr.io/azuretek/nucleo-gateway:0.0.1-dev.138 (from 0.0.1-dev.137 to 0.0.1-dev.138)
-  2. Stop nucleo-gateway; the gateway is down from here until the new one is healthy
+  2. Stop nucleo-gateway; the gateway is down from here until the new one is ready
   3. Copy the state volume nucleo-state into nucleo-state-previous while it is stopped
   4. Keep the old container as nucleo-gateway-previous, stopped, for rollback
   5. Create nucleo-gateway from ghcr.io/azuretek/nucleo-gateway:0.0.1-dev.138 with every setting of the old container: environment, mounts, networks, ports, limits and restart policy
-  6. Start it, wait up to 15 minutes for its health check, then check its version and that it answers
+  6. Start it, wait up to 15 minutes for it to report ready on /readyz (a channel already failing on the old one does not hold it), then check its version and that it answers, and that it stays ready for 30 seconds
   7. If it fails, roll back by itself: the old container and the state as it was before the update
 Nothing has changed. Run it again with --apply to update.
 ```
@@ -82,11 +82,15 @@ Before it changes anything, `update` reads the gateway's lock files and refuses 
 
 It keeps one generation for rollback: the old container, stopped, and a copy of the state taken while the gateway was stopped. The copy needs as much free disk as the state itself. The next update replaces them.
 
-If the new version's health check fails, the container stops, or `--health-deadline` (900 seconds by default; a first start can be slow while the gateway checks its database) passes, `update` rolls back by itself and exits `1`. Pass `--no-rollback` to leave a failed update in place for inspection.
+`update` admits the new version when the gateway itself says it is ready, not merely alive. The image's Docker health check asks `/healthz`, which answers as soon as the gateway listens; `update` asks `/readyz` from inside the container, which stays `503` until startup has finished: the databases are open, plugins are loaded, chat can be sent and every channel has connected. It asks on the port the gateway's lock records, falling back to `OPENCLAW_GATEWAY_PORT` and then the container's published port, and over TLS when the gateway serves TLS. A good release is admitted as soon as it is ready, without waiting for Docker's first health interval. A channel that was already failing on the old gateway before the update does not hold the new one, since the release did not cause it; a channel that only the new version fails does. A release without `/readyz` is admitted on its Docker health check, as before.
+
+Once it is ready, `update` keeps checking `/readyz` and the container for a short soak (`--soak`, 30 seconds by default, `0` to skip) before it recreates the sidecars and reports success, so a release that falls over just after it came up is caught too.
+
+If the new container stops, Docker calls it unhealthy, it is not ready by `--health-deadline` (900 seconds by default; a first start can be slow while the gateway checks its database), or it stops being ready during the soak, `update` rolls back by itself and exits `1`. Its error, and a detached run's log, name the check that failed, what `/readyz` last said, and the new container's last log lines, read before the rollback removes it. Pass `--no-rollback` to leave a failed update in place for inspection. `env set`, `env unset` and `update --spec` wait the same way; `rollback` waits for the old version's core to be ready, without holding it on a channel.
 
 `nucleoctl rollback --apply` returns to the old container and puts the state back as it was before the update, so anything changed since is lost. It also finishes an update that was interrupted partway, for example by Ctrl-C.
 
-Containers that run in the gateway's network namespace (Docker's `network_mode: container:` or Compose's `network_mode: service:`), such as a socket proxy, lose their network whenever the gateway restarts. `update` and `rollback` recreate them after the gateway is healthy, so they join the container running now.
+Containers that run in the gateway's network namespace (Docker's `network_mode: container:` or Compose's `network_mode: service:`), such as a socket proxy, lose their network whenever the gateway restarts. `update` and `rollback` recreate them after the gateway is ready, so they join the container running now.
 
 ### Stop timeout
 
@@ -304,6 +308,8 @@ Volume     nucleo-state -> /state (3.2 MB)
 
 Exit codes: `0` success, `1` an error (no install found, Docker unreachable), `2` a usage error, `3` the gateway was found but is not running and healthy.
 
+While Docker's health check still says `starting`, which can last a whole health interval after `update` admitted a release on `/readyz`, `status` asks `/readyz` itself and shows the answer (`running, starting, ready on /readyz`, and `ready` in `--json`). A gateway that says it is ready counts as healthy.
+
 ## Commands
 
 | Command | What it does |
@@ -316,7 +322,7 @@ Exit codes: `0` success, `1` an error (no install found, Docker unreachable), `2
 | `nucleoctl cuate` | Installs or adopts a Cuate server on a Mac and connects the gateway's iMessage channel to it, over ssh with Cuate's own commands |
 | `nucleoctl token` | Prints the gateway's sign-in token |
 | `nucleoctl self-update` | Moves nucleoctl itself to the newest release, or the one `--version` names, checked against the release's `SHA256SUMS` |
-| `nucleoctl update` | Moves to a new release, keeping the old one, and rolls back on its own if the new one is not healthy |
+| `nucleoctl update` | Moves to a new release, keeping the old one, and rolls back on its own if the new one is not ready |
 | `nucleoctl rollback` | Returns to the release and state from before the last update |
 | `nucleoctl backup` / `restore` | Writes and restores a consistent copy of the gateway's state |
 
@@ -326,7 +332,7 @@ Every command that changes something prints its plan and changes nothing unless 
 
 `nucleoctl` does not run Núcleo itself. Núcleo runs as the `nucleo-gateway` container image, and `nucleoctl` manages that container through the Docker API. Commands are written against a runtime interface with Docker as the first backend, so a Kubernetes backend can follow. Installed as `kubectl-nucleo`, the same binary will work as a kubectl plugin (`kubectl nucleo <command>`) once that backend exists.
 
-`nucleoctl` relies on three things from a Núcleo release: the `nucleo-gateway` image name, the image's labels (`org.opencontainers.image.version`, `org.opencontainers.image.revision` and `nucleo.pin`), and the image's own Docker health check. `install` also relies on the image's `node dist/index.js` command line for writing config and checking sign-in. CI installs the second-newest published release on a clean runner, updates it to the newest, rolls it back, and checks each step with `status` and `token`, so a release that changes any of them fails here. It then adopts a gateway Docker Compose made (a local build, its state in a host folder, a private network, a container in its network namespace), updates it to a local build of the newest release, and rolls it back.
+`nucleoctl` relies on four things from a Núcleo release: the `nucleo-gateway` image name, the image's labels (`org.opencontainers.image.version`, `org.opencontainers.image.revision` and `nucleo.pin`), the image's own Docker health check, and the gateway's `/readyz`. `install` also relies on the image's `node dist/index.js` command line for writing config and checking sign-in. CI installs the second-newest published release on a clean runner, updates it to the newest, rolls it back, and checks each step with `status` and `token`, so a release that changes any of them fails here. It updates to an image that passes its health check and is never ready, and checks that `update` rolls back by itself and says why. It then adopts a gateway Docker Compose made (a local build, its state in a host folder, a private network, a container in its network namespace), updates it to a local build of the newest release, and rolls it back.
 
 ## Platforms
 
