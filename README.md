@@ -308,6 +308,8 @@ Volume     nucleo-state -> /state (3.2 MB)
 
 Exit codes: `0` success, `1` an error (no install found, Docker unreachable), `2` a usage error, `3` the gateway was found but is not running and healthy.
 
+While Docker's health check still says `starting`, which can last a whole health interval after `update` admitted a release on `/readyz`, `status` asks `/readyz` itself and shows the answer (`running, starting, ready on /readyz`, and `ready` in `--json`). A gateway that says it is ready counts as healthy.
+
 ## Commands
 
 | Command | What it does |

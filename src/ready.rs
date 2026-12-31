@@ -156,6 +156,11 @@ pub async fn baseline<R: Runtime>(runtime: &R, name: &str) -> Gate {
     }
 }
 
+/// Whether a running gateway's core answers `/readyz` as ready, for a caller that only reports it.
+pub async fn core_ready<R: Runtime>(runtime: &R, detail: &ContainerDetail) -> bool {
+    probe(runtime, detail, &Gate::Core).await == Probe::Ready
+}
+
 /// Fails at once when the container stopped or Docker calls it unhealthy, naming the check.
 fn still_up(detail: &ContainerDetail) -> anyhow::Result<()> {
     let name = &detail.name;
@@ -177,9 +182,7 @@ pub async fn wait_ready<R: Runtime>(runtime: &R, name: &str, deadline: Duration,
         match probe(runtime, &detail, gate).await {
             Probe::Ready => return Ok(()),
             Probe::Absent if matches!(detail.health.as_deref(), Some("healthy") | None) => return Ok(()),
-            Probe::Absent => {
-                last = "this release has no /readyz, and its Docker health check is still starting".into()
-            }
+            Probe::Absent => last = "this release has no /readyz, and its Docker health check is still starting".into(),
             Probe::NotReady(why) => last = why,
         }
         if start.elapsed() >= deadline {
