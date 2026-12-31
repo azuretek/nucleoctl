@@ -410,9 +410,11 @@ async fn sharing<R: Runtime>(runtime: &R, name: &str) -> anyhow::Result<Vec<Stri
 /// an older one unless asked.
 pub async fn prepare<R: Runtime>(runtime: &R, options: &UpdateOptions) -> anyhow::Result<Prepared> {
     let detail = managed(runtime, options.container.as_deref(), options.adopt).await?;
-    let healthy = detail.state == "running" && matches!(detail.health.as_deref(), None | Some("healthy"));
-    if !healthy {
-        let health = detail.health.as_deref().map(|h| format!(", {h}")).unwrap_or_default();
+    if !ready::is_up(runtime, &detail).await {
+        let mut health = detail.health.as_deref().map(|h| format!(", {h}")).unwrap_or_default();
+        if detail.state == "running" && detail.health.as_deref() == Some("starting") {
+            health.push_str(", not ready on /readyz");
+        }
         bail!(
             "{} is not running and healthy ({}{health}); see nucleoctl status, and nucleoctl rollback if an update \
              did not finish",
@@ -2068,6 +2070,22 @@ mod tests {
         assert!(err.contains("was not ready during the soak") && err.contains("chat-startup"), "{err}");
         assert_eq!(engine.running("nucleo-gateway").as_deref(), Some(OLD));
         assert_eq!(state(&engine), ["db@0.0.1-dev.7"]);
+    }
+
+    #[test]
+    fn an_update_starts_from_a_gateway_docker_still_calls_starting_once_it_says_it_is_ready() {
+        let engine = Engine { health: BTreeMap::from([(OLD.into(), "starting".into())]), ..Engine::installed() };
+        block_on(apply_update(&engine, &options(NEW), &mut |_| {})).unwrap();
+        assert_eq!(engine.running("nucleo-gateway").as_deref(), Some(NEW));
+
+        let engine = Engine {
+            health: BTreeMap::from([(OLD.into(), "starting".into())]),
+            readiness: BTreeMap::from([(OLD.into(), Readiness::Never)]),
+            ..Engine::installed()
+        };
+        let err = block_on(prepare(&engine, &options(NEW))).err().unwrap().to_string();
+        assert!(err.contains("is not running and healthy (running, starting, not ready on /readyz)"), "{err}");
+        assert_eq!(engine.running("nucleo-gateway").as_deref(), Some(OLD));
     }
 
     #[test]

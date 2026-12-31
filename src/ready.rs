@@ -156,6 +156,18 @@ pub async fn baseline<R: Runtime>(runtime: &R, name: &str) -> Gate {
     }
 }
 
+/// Whether a gateway is up: running, and healthy or without a health check, or still `starting` by Docker's health
+/// check while its core says it is ready. Docker's check can say `starting` for a whole interval after an update or
+/// rollback admitted the gateway on `/readyz`, and a gateway that is ready then is not down.
+pub async fn is_up<R: Runtime>(runtime: &R, detail: &ContainerDetail) -> bool {
+    detail.state == "running"
+        && match detail.health.as_deref() {
+            None | Some("healthy") => true,
+            Some("starting") => core_ready(runtime, detail).await,
+            Some(_) => false,
+        }
+}
+
 /// Whether a running gateway's core answers `/readyz` as ready, for a caller that only reports it.
 pub async fn core_ready<R: Runtime>(runtime: &R, detail: &ContainerDetail) -> bool {
     probe(runtime, detail, &Gate::Core).await == Probe::Ready
